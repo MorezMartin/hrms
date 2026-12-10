@@ -1,3 +1,4 @@
+# GATE-SOHR-SORT-FIX-OK
 # Copyright (c) 2023, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
@@ -6,6 +7,19 @@ from frappe import _
 from frappe.utils import get_datetime, datetime
 import itertools
 from erpnext.setup.doctype.item_group import item_group
+
+
+def _sort_key(value):
+	"""Cle de tri tolerante aux valeurs manquantes.
+
+	Les lignes fusionnees du rapport melangent Shift Request, Shift Assignment
+	et Timesheet Detail : certains champs de date/heure sont absents ou NULL
+	(Timesheet Detail.from_time notamment). Comparer None a un datetime leve
+	un TypeError en Python 3, donc on pousse les valeurs vides en fin de tri.
+	"""
+	if value is None:
+		return (1, "")
+	return (0, str(value))
 
 
 def execute(filters=None):
@@ -54,7 +68,7 @@ def get_avaibilities(filters=None):
 			)
 	if not isinstance(shift_avs, list):
 		shift_avs = [shift_avs]
-	shift_avs = sorted(shift_avs, key=lambda d: d['from_date'])
+	shift_avs = sorted(shift_avs, key=lambda d: _sort_key(d.get('from_date')))
 	shift_rqs = frappe.db.get_all(
 			'Shift Request',
 			{
@@ -67,7 +81,7 @@ def get_avaibilities(filters=None):
 			)
 	if not isinstance(shift_rqs, list):
 		shift_rqs = [shift_rqs]
-	shift_rqs = sorted(shift_rqs, key=lambda d: d['from_date'])
+	shift_rqs = sorted(shift_rqs, key=lambda d: _sort_key(d.get('from_date')))
 	shift_ass = frappe.db.get_all(
 			'Shift Assignment',
 			{
@@ -80,7 +94,7 @@ def get_avaibilities(filters=None):
 			)
 	if not isinstance(shift_ass, list):
 		shift_ass = [shift_ass]
-	shift_ass = sorted(shift_ass, key=lambda d: d['start_date'])
+	shift_ass = sorted(shift_ass, key=lambda d: _sort_key(d.get('start_date')))
 	tss = frappe.db.get_all(
 			'Timesheet',
 			{
@@ -99,7 +113,7 @@ def get_avaibilities(filters=None):
 	employees += [aas['employee'] for aas in shift_ass]
 	employees += [ts['employee'] for ts in tss]
 	employees = set(employees)
-	employees = sorted(employees, key=lambda d: frappe.db.get_value('Employee', d, 'employee_name'))
+	employees = sorted(employees, key=lambda d: frappe.db.get_value('Employee', d, 'employee_name') or '')
 	emps = [{'name': _('Employees'), 'indent': 0}]
 	for emp in employees:
 		savs, srqs, sas, ts_s = [], [], [], []
@@ -237,7 +251,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 				'Shift Request',
 				{'sales_order': sales_order, 'docstatus': ['<', '2'], 'activity_type': ['in', filters.get('activity_type')]}
 				)
-		srqs = sorted(srqs, key=lambda d: d['from_date'])
+		srqs = sorted(srqs, key=lambda d: _sort_key(d.get('from_date')))
 		sass = frappe.db.get_all(
 				'Shift Assignment',
 				{'sales_order': sales_order, 'docstatus': ['<', '2'], 'activity_type': ['in', filters.get('activity_type')]},
@@ -248,7 +262,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 				'Shift Assignment',
 				{'sales_order': sales_order, 'docstatus': ['<', '2'], 'activity_type': ['in', filters.get('activity_type')]}
 				)
-		sass = sorted(sass, key=lambda d: d['start_date'])
+		sass = sorted(sass, key=lambda d: _sort_key(d.get('start_date')))
 		tls = frappe.db.get_all(
 				'Timesheet Detail',
 				{'sales_order': sales_order, 'docstatus': ['<', '2'], 'activity_type': ['in', filters.get('activity_type')]},
@@ -270,7 +284,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 				'Shift Request',
 				{'sales_order': sales_order, 'docstatus': ['<', '2']}
 				)
-		srqs = sorted(srqs, key=lambda d: d['from_date'])
+		srqs = sorted(srqs, key=lambda d: _sort_key(d.get('from_date')))
 		sass = frappe.db.get_all(
 				'Shift Assignment',
 				{'sales_order': sales_order, 'docstatus': ['<', '2']},
@@ -281,7 +295,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 				'Shift Assignment',
 				{'sales_order': sales_order, 'docstatus': ['<', '2']}
 				)
-		sass = sorted(sass, key=lambda d: d['start_date'])
+		sass = sorted(sass, key=lambda d: _sort_key(d.get('start_date')))
 		tls = frappe.db.get_all(
 				'Timesheet Detail',
 				{'sales_order': sales_order, 'docstatus': ['<', '2']},
@@ -294,14 +308,22 @@ def get_sales_order_links(sales_order=None, filters=None):
 				)
 	qties = {'shift_requests': n_srqs, 'shift_assignments': n_sass, 'timesheets': n_tls}
 	for tl in tls:
-		ts = frappe.get_all('Timesheet', {'name': tl['parent'], 'docstatus': ['<', '2']}, ['name', 'employee'])[0]
+		# Le parent peut avoir ete supprime : get_all(...)[0] leverait IndexError.
+		parent_ts = frappe.get_all(
+			'Timesheet',
+			{'name': tl['parent'], 'docstatus': ['<', '2']},
+			['name', 'employee'],
+		)
+		if not parent_ts:
+			continue
+		ts = parent_ts[0]
 		ts.update({'from_time': tl['from_time'], 'to_time': tl['to_time'], 'activity_type': tl['activity_type']})
 		tss.append(ts)
 	employees = [rq['employee'] for rq in srqs]
 	employees += [aas['employee'] for aas in sass]
 	employees += [ts['employee'] for ts in tss]
 	employees = set(employees)
-	employees = sorted(employees, key=lambda d: frappe.db.get_value('Employee', d, 'employee_name'))
+	employees = sorted(employees, key=lambda d: frappe.db.get_value('Employee', d, 'employee_name') or '')
 	for emp in employees:
 		srq_s = []
 		sa_s = []
@@ -314,9 +336,9 @@ def get_sales_order_links(sales_order=None, filters=None):
 				from_time = None
 				to_time = None
 				if isinstance(sd, datetime.date):
-					from_time = get_datetime(sd) + frappe.db.get_value('Shift Type', shift_type, 'start_time')
+					from_time = get_datetime(sd) + (frappe.db.get_value('Shift Type', shift_type, 'start_time') or datetime.timedelta(0))
 				if isinstance(ed, datetime.date):
-					to_time = get_datetime(ed) + frappe.db.get_value('Shift Type', shift_type, 'end_time')
+					to_time = get_datetime(ed) + (frappe.db.get_value('Shift Type', shift_type, 'end_time') or datetime.timedelta(0))
 				srq_s.append({
 					'employee': emp,
 					'employee_name': frappe.db.get_value('Employee', srq['employee'], 'employee_name'),
@@ -334,9 +356,9 @@ def get_sales_order_links(sales_order=None, filters=None):
 				from_time = None
 				to_time = None
 				if isinstance(sd, datetime.date):
-					from_time = get_datetime(sd) + frappe.db.get_value('Shift Type', shift_type, 'start_time')
+					from_time = get_datetime(sd) + (frappe.db.get_value('Shift Type', shift_type, 'start_time') or datetime.timedelta(0))
 				if isinstance(ed, datetime.date):
-					to_time = get_datetime(ed) + frappe.db.get_value('Shift Type', shift_type, 'end_time')
+					to_time = get_datetime(ed) + (frappe.db.get_value('Shift Type', shift_type, 'end_time') or datetime.timedelta(0))
 				sa_s.append({
 					'employee': emp,
 					'employee_name': frappe.db.get_value('Employee', sas['employee'], 'employee_name'),
@@ -365,7 +387,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 				ts = {}
 			line = {**srq, **sa, **ts, 'indent': 2}
 			sols.append(line)
-		sols = sorted(sols, key=lambda d: d['from_time'])
+		sols = sorted(sols, key=lambda d: _sort_key(d.get("from_time")))
 	return { 'sols': sols, 'qties': qties }
 
 def get_summary(filters=None):
