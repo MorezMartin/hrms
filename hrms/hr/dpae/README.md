@@ -14,12 +14,21 @@ une base Frappe.
 | Swagger « DPAE v1.0.0 » | authentification XML avec `siret`, `nom`, `prenom`, `motdepasse`, `service`, `Content-Type: application/xml` ; jeton ensuite porté par `Authorization: DPAELogin jeton=...` ; dépôt unitaire (un salarié par flux) ; ressources de retours `lister-retours-declarant`, `lister-retours-flux`, `telecharger-retour` ; dates de chemin `yyyyMMddHHmmss` (14 chiffres, 24 h) ; `idFlux` 1–50 caractères, `idRetour` 1–10 |
 | `NAT/5491` | règles de déclaration : NIR de 13 ou 15 caractères avec les cas `2A`/`2B` et cohérence sexe/année/mois avec l'identité déclarée, département de naissance obligatoire, types de contrat **`1` = CDD, `2` = CDI, `3` = CTT**, date d'embauche à ±1 an de la déclaration (une date passée dans cette fenêtre est admise), service de santé référencé ou `MT01`/`MT999`, obligatoire sauf CTT |
 
-**Limite de vérification.** Les hôtes `*.urssaf.fr` sont injoignables depuis
-l'atelier de forge : la connexion TCP vers `depot.dpae-edi.urssaf.fr:443` et vers
-`portailapi.urssaf.fr` n'aboutit pas. La FAQ `NAT/5493`, le Swagger `DPAE v1.0.0`
-et le document `NAT/5491` n'ont donc pas pu être relus pendant ce chantier : leurs
-règles sont reprises du plan de forge et du contrat de gate. Les points qui en
-dépendent sont marqués « à confirmer » ci-dessous et dans le code.
+**État de vérification des sources.** Les hôtes `*.urssaf.fr` sont injoignables
+depuis l'atelier de forge : la connexion TCP vers `depot.dpae-edi.urssaf.fr:443`
+et vers `portailapi.urssaf.fr` n'aboutit pas. Ce qui a pu être recoupé, et ce qui
+ne l'a pas été :
+
+| Élément | État |
+| --- | --- |
+| `service=25` (déclarant/tiers déclarant), `service=98` (concentrateur) | **recoupé** dans la FAQ `NAT/5493` |
+| indicateur de test `1` en XML, `120` en réel, sur le service de production (pas de sandbox) | **recoupé** dans la FAQ `NAT/5493` |
+| `https://mon.urssaf.fr/authentifier_dpae`, `/deposer-dsn/1.0/`, `/lister-retours-flux/1.0/{idFlux}`, `/telecharger-retour/1.0/{idFlux}/{idRetour}` | **recoupés** dans la FAQ `NAT/5493` et la table d'adressage `NAT/5492` |
+| `/lister-retours-declarant/1.0/…`, format de date `yyyyMMddHHmmss`, longueurs d'identifiants, `Content-Type: application/xml`, racine `identifiants`, jeton `DPAELogin jeton=…` | **non relus** : Swagger `DPAE v1.0.0` inaccessible — repris du contrat de gate |
+| types `1=CDD` `2=CDI` `3=CTT`, fenêtre ±1 an, `MT01`/`MT999`, cohérence du NIR | **non relus** : `NAT/5491` inaccessible et absent de la FAQ — repris du contrat de gate |
+
+Les points de la dernière ligne restent donc « à confirmer » avec le compte
+abonné avant tout dépôt réel, comme indiqué plus bas et dans le code.
 
 ## Contenu
 
