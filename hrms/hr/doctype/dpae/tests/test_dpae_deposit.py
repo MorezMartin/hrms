@@ -447,20 +447,141 @@ class ProofBoundaryTest(DepositTestCase):
 		self.assertIsNone(self.bulk.validate_deposit_answer(object(), doc))
 		self.assertEqual(self.declarations()[doc.name]["status"], "Validé")
 
+	def test_the_proof_built_by_the_validator_is_the_one_the_confirmation_received(self):
+		"""Identity, not equality: the object built is the object transmitted.
+
+		The previous delivery built a proof and then called the confirmation with
+		the controller's own token, so the proof was constructed and ignored. The
+		recorder here sits on :func:`confirm_deposit`, the dedicated server step,
+		and holds the argument it was handed: it must be the very object
+		:func:`validate_deposit_answer` returns.
+		"""
+
+		doc = self.valid()
+		self.arm()
+		received = []
+		original = self.bulk.confirm_deposit
+
+		def recorder(declaration, proof):
+			received.append((declaration, proof))
+			return original(declaration, proof)
+
+		self.bulk.confirm_deposit = recorder
+		try:
+			built = self.bulk.validate_deposit_answer(BULK.DepositResponse(200, {}, RAW_BODY), doc)
+		finally:
+			self.bulk.confirm_deposit = original
+
+		self.assertEqual(len(received), 1)
+		declaration, transmitted = received[0]
+		self.assertIs(declaration, doc)
+		self.assertIs(transmitted, built)
+		self.assertTrue(self.bulk._is_deposit_proof(transmitted))
+		self.assertEqual(self.declarations()[doc.name]["status"], "Déclaré")
+
+	def test_the_confirmation_returns_the_proof_it_verified(self):
+		"""The step answers the same object it received, so the chain is checkable."""
+
+		first = self.valid(harness.DETAIL)
+		second = self.valid(harness.OTHER_DETAIL)
+		self.arm()
+
+		# Capture a genuine proof without writing: the recorder stands in for the
+		# step, so the object it hands back is the one the validator built.
+		captured = []
+		original = self.bulk.confirm_deposit
+		self.bulk.confirm_deposit = lambda declaration, proof: captured.append(proof) or proof
+		try:
+			proof = self.bulk.validate_deposit_answer(BULK.DepositResponse(200, {}, RAW_BODY), first)
+		finally:
+			self.bulk.confirm_deposit = original
+		self.assertIs(captured[0], proof)
+		self.assertEqual(self.declarations()[first.name]["status"], "Validé")
+
+		# The real step verifies that very proof and answers it unchanged.
+		self.assertIs(self.bulk.confirm_deposit(second, proof), proof)
+		self.assertEqual(self.declarations()[second.name]["status"], "Déclaré")
+
+	def test_a_forged_proof_is_refused_before_any_write(self):
+		"""A hand-made proof is never a declaration, and it writes nothing."""
+
+		doc = self.valid()
+
+		class LookAlike:
+			__slots__ = ("_token", "reference")
+
+			def __init__(self):
+				self._token = object()
+				self.reference = "RETOUR-FICTIF-0001"
+
+		forged = {
+			"none": None,
+			"true": True,
+			"object": object(),
+			"namespace": types.SimpleNamespace(validated=True),
+			"hand-made-token": BULK.DepositProof(object(), "RETOUR-FICTIF-0001"),
+			"look-alike": LookAlike(),
+		}
+		for label, proof in forged.items():
+			with self.subTest(proof=label):
+				self.assertFalse(self.bulk._is_deposit_proof(proof))
+				with self.assertRaises(harness.ValidationError) as raised:
+					self.bulk.confirm_deposit(doc, proof)
+				self.assertIn("preuve", str(raised.exception))
+				self.assertEqual(self.declarations()[doc.name]["status"], "Validé")
+				self.assertEqual(self.line()["status"], "Draft")
+				self.assertEqual(self.sheet()["status"], "Draft")
+				self.assertEqual(self.store.savepoints, {})
+
+	def test_the_deposit_proof_does_not_replace_the_controller_token(self):
+		"""The proof is distinct from ``DECLARATION_CONFIRMATION``, not a substitute."""
+
+		doc = self.valid()
+		self.arm()
+		proof = self.bulk.validate_deposit_answer(BULK.DepositResponse(200, {}, RAW_BODY), doc)
+		self.assertTrue(self.bulk._is_deposit_proof(proof))
+		self.assertNotEqual(proof, CONTROLLER.DECLARATION_CONFIRMATION)
+
+		fresh = self.valid(harness.OTHER_DETAIL)
+		with self.assertRaises(harness.ValidationError):
+			# The controller accepts its own token only: a deposit proof passed in
+			# its place grants nothing.
+			self.controller.confirm_declaration(fresh, proof)
+		self.assertEqual(self.declarations()[fresh.name]["status"], "Validé")
+
+	def test_an_adapter_alone_never_produces_a_proof(self):
+		"""The adapter cannot manufacture the business proof it is not asked for."""
+
+		doc = self.valid()
+		self.bulk.set_deposit_transport(Transport())
+		self.bulk.clear_deposit_validator()
+		self.assertIsNone(self.bulk.validate_deposit_answer(BULK.DepositResponse(200, {}, RAW_BODY), doc))
+		self.assertEqual(self.declarations()[doc.name]["status"], "Validé")
+
 	def test_the_whitelisted_endpoint_never_calls_the_confirmation(self):
-		"""A structural control: the nesting of the two functions is the proof."""
+		"""A structural control: the nesting of the functions is the proof."""
 
 		endpoint = inspect.getsource(self.bulk.deposit_dpae_batch)
 		worker = inspect.getsource(self.bulk._deposit_one)
 		validator_function = inspect.getsource(self.bulk.validate_deposit_answer)
-		self.assertNotIn("confirm_declaration(", endpoint)
-		self.assertNotIn("confirm_declaration(", worker)
-		self.assertIn("confirm_declaration(doc, DECLARATION_CONFIRMATION)", validator_function)
+		for source in (endpoint, worker, validator_function):
+			self.assertNotIn("confirm_declaration(", source)
+			self.assertNotIn("DECLARATION_CONFIRMATION", source)
+		self.assertIn("confirm_deposit(doc, proof)", validator_function)
 		self.assertIn("validate_deposit_answer", worker)
+
+	def test_the_dedicated_step_verifies_the_proof_before_delegating(self):
+		step = inspect.getsource(self.bulk.confirm_deposit)
+		self.assertIn("_is_deposit_proof(proof)", step)
+		self.assertIn("confirm_declaration(doc, DECLARATION_CONFIRMATION)", step)
+		# The proof is checked before the controller is reached, so a forged one
+		# cannot write on its way to the delegation.
+		self.assertLess(step.index("_is_deposit_proof(proof)"), step.index("confirm_declaration("))
 
 	def test_the_module_confirms_from_one_place_only(self):
 		source = inspect.getsource(self.bulk)
 		self.assertEqual(source.count("confirm_declaration(doc, DECLARATION_CONFIRMATION)"), 1)
+		self.assertEqual(source.count("def _is_deposit_proof("), 1)
 
 
 class PermissionTest(DepositTestCase):
@@ -492,6 +613,7 @@ class PermissionTest(DepositTestCase):
 			"set_deposit_validator",
 			"clear_deposit_validator",
 			"validate_deposit_answer",
+			"confirm_deposit",
 		):
 			with self.subTest(name=name):
 				self.assertFalse(getattr(getattr(self.bulk, name), "whitelisted", False))

@@ -140,32 +140,64 @@ class PeriodTest(BulkTestCase):
 		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
 		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["created"]])
 
-	def test_the_period_filter_asks_the_database_for_the_rows_without_end_date(self):
-		"""The one-day window is a SQL branch, not a Python fallback.
+	def test_the_period_filter_carries_the_null_branch_in_the_canonical_form(self):
+		"""The one-day window is a SQL branch, and the group starts on a condition.
 
-		``Timesheet.end_date`` is not required, and the harness now evaluates a
-		filter the way SQL does: ``NULL >= x`` is never true. A query carrying
-		the bare comparison would therefore lose those rows before the fallback
-		could see them, which is exactly the defect this control pins.
+		``Timesheet.end_date`` is not required, and the harness evaluates a filter
+		the way Frappe parses it and the way SQL compares it: ``NULL >= x`` is
+		never true. A query carrying the bare comparison would therefore lose
+		those rows before the fallback could see them, which is exactly the defect
+		this control pins — and ``["or", [...]]`` would not even parse, because a
+		group starts with a condition and not with the operator.
 		"""
 
 		self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
 		filters = next(filters for doctype, filters in self.store.queries if doctype == "Timesheet")
 		self.assertIsInstance(filters, list)
-		groups = [clause for clause in filters if str(clause[0]).lower() == "or"]
-		self.assertEqual(len(groups), 1, filters)
-		branches = groups[0][1]
-		self.assertTrue(
-			any(
-				str(branch[1]) == "end_date" and str(branch[2]) == "is" and branch[3] == "not set"
-				for branch in branches
-			),
-			branches,
+		self.assertEqual(len(filters), 3, filters)
+		self.assertEqual(filters[1], "and", filters)
+		self.assertNotEqual(str(filters[0]).lower(), "or", filters)
+
+		tree = harness.filter_syntax.parse(filters, fields=harness.FILTER_FIELDS["Timesheet"])
+		self.assertEqual(tree[0], "and", tree)
+		start_bound, window = tree[1]
+		self.assertEqual(start_bound[1:3], ("start_date", "<="), start_bound)
+		self.assertEqual(window[0], "or", window)
+		self.assertIn(
+			("end_date", ">=", harness.START_DATE),
+			[clause[1:] for clause in harness.filter_syntax.conditions(window)],
 		)
-		self.assertTrue(
-			any(str(branch[1]) == "end_date" and str(branch[2]) == ">=" for branch in branches),
-			branches,
+		self.assertIn(
+			("end_date", "is", "not set"),
+			[clause[1:] for clause in harness.filter_syntax.conditions(window)],
 		)
+
+	def test_the_previous_filter_shape_is_refused_by_the_frappe_parser(self):
+		"""The rejected form, replayed: it is not a group Frappe knows.
+
+		``["or", [[...], [...]]]`` puts the operator where a condition belongs. No
+		branch of ``apply_filters`` detects that as nested, so the clause reaches
+		``apply_list_filters`` as ``[field, value]`` and the fieldname ``"or"`` is
+		refused — the very failure the previous delivery shipped.
+		"""
+
+		start, end = harness.START_DATE, "2026-12-31"
+		rejected = [
+			["Timesheet", "start_date", "<=", end],
+			["or", [["Timesheet", "end_date", ">=", start], ["Timesheet", "end_date", "is", "not set"]]],
+		]
+		with self.assertRaises(harness.filter_syntax.FrappeFilterError) as raised:
+			harness.filter_syntax.parse(rejected, fields=harness.FILTER_FIELDS["Timesheet"])
+		self.assertIn("or", str(raised.exception))
+
+		# And the nested parser alone refuses the same leading operator, with the
+		# message the server throws for a group that does not start on a condition.
+		with self.assertRaises(harness.filter_syntax.FrappeFilterError) as raised:
+			harness.filter_syntax.parse_group(
+				["or", ["Timesheet", "end_date", ">=", start]],
+				fields=harness.FILTER_FIELDS["Timesheet"],
+			)
+		self.assertIn("Invalid start for filter condition", str(raised.exception))
 
 	def test_an_empty_end_date_is_read_as_missing(self):
 		self.sheet()["end_date"] = ""
@@ -217,6 +249,151 @@ class PeriodTest(BulkTestCase):
 		self.assertEqual(result["created"], [])
 		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["skipped"]])
 		self.assertIn("annulée", result["skipped"][0]["reason"])
+
+
+def _frappe_query_path():
+	"""The real ``frappe/database/query.py``, when this machine has one.
+
+	``DPAE_FRAPPE_QUERY`` names it explicitly; otherwise the bench layout is
+	tried — ``apps/hrms`` next to ``apps/frappe``. ``None`` means the parseur is
+	not available here and the real-parser control is skipped, never faked.
+	"""
+
+	explicit = os.environ.get("DPAE_FRAPPE_QUERY")
+	candidates = [explicit] if explicit else []
+	candidates.append(os.path.join(os.path.dirname(REPO_ROOT), "frappe", "database", "query.py"))
+	for candidate in candidates:
+		if candidate and os.path.isfile(candidate):
+			return candidate
+	return None
+
+
+class RealFrappeParserTest(unittest.TestCase):
+	"""The period clause run through Frappe's own parser, not only the double.
+
+	The transcription in ``frappe_filter_syntax`` is what every harness filter is
+	evaluated with, so a shape it refuses fails a test. This class adds the direct
+	evidence when a Frappe checkout is present: it extracts
+	``_parse_nested_filters`` and ``_condition_to_criterion`` from the real
+	``frappe/database/query.py`` and executes that source, with nothing stubbed
+	but the pypika criterion builder.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		path = _frappe_query_path()
+		if not path:
+			raise unittest.SkipTest("no frappe/database/query.py on this machine")
+		import ast
+		import textwrap
+		import types
+
+		with open(path, encoding="utf-8") as handle:
+			source = handle.read()
+		tree = ast.parse(source)
+		wanted = ("_parse_nested_filters", "_condition_to_criterion")
+		segments = {}
+		for node in ast.walk(tree):
+			if isinstance(node, ast.FunctionDef) and node.name in wanted:
+				segments[node.name] = ast.get_source_segment(source, node)
+		if set(segments) != set(wanted):
+			raise unittest.SkipTest(f"unexpected parser shape in {path}")
+
+		class Refused(Exception):
+			pass
+
+		def throw(message, *args, **kwargs):
+			raise Refused(str(message))
+
+		fake = types.ModuleType("frappe")
+		fake._ = lambda text, *args, **kwargs: text
+		fake.throw = throw
+		fake.ValidationError = Refused
+
+		body = "\n\n".join(textwrap.dedent(segments[name]).replace("\t", "    ") for name in wanted)
+		module = "class Query:\n" + textwrap.indent(body, "    ")
+		namespace = {
+			"frappe": fake,
+			"_": fake._,
+			"OPERATOR_MAP": {
+				operator: None
+				for operator in (
+					"=",
+					"!=",
+					"<",
+					">",
+					"<=",
+					">=",
+					"in",
+					"not in",
+					"like",
+					"not like",
+					"between",
+					"is",
+				)
+			},
+			"get_additional_filters_from_hooks": lambda: {},
+		}
+		# The transcribed functions import ``_`` from ``frappe`` inside the body.
+		previous = sys.modules.get("frappe")
+		sys.modules["frappe"] = fake
+		try:
+			exec(compile(module, path, "exec"), namespace)
+		finally:
+			if previous is None:
+				sys.modules.pop("frappe", None)
+			else:
+				sys.modules["frappe"] = previous
+
+		class Node:
+			def __init__(self, label):
+				self.label = label
+
+			def __and__(self, other):
+				return Node(f"AND({self.label}, {other.label})")
+
+			def __or__(self, other):
+				return Node(f"OR({self.label}, {other.label})")
+
+		query = namespace["Query"]()
+		query._build_criterion_for_simple_filter = lambda field, value, operator="=", doctype=None: Node(
+			f"{field} {operator} {value}"
+		)
+		cls.query = query
+		cls.refused = Refused
+		cls.path = path
+
+	def test_the_real_parser_accepts_the_canonical_period_clause(self):
+		start, end = harness.START_DATE, "2026-12-31"
+		tree = self.query._parse_nested_filters(
+			[
+				["Timesheet", "start_date", "<=", end],
+				"and",
+				[
+					["Timesheet", "end_date", ">=", start],
+					"or",
+					["Timesheet", "end_date", "is", "not set"],
+				],
+			]
+		)
+		self.assertEqual(
+			tree.label,
+			f"AND(start_date <= {end}, OR(end_date >= {start}, end_date is not set))",
+			self.path,
+		)
+
+	def test_the_real_parser_refuses_a_group_that_starts_on_the_operator(self):
+		with self.assertRaises(self.refused) as raised:
+			self.query._parse_nested_filters(
+				[
+					"or",
+					[
+						["Timesheet", "end_date", ">=", harness.START_DATE],
+						["Timesheet", "end_date", "is", "not set"],
+					],
+				]
+			)
+		self.assertIn("Invalid start for filter condition", str(raised.exception))
 
 
 class DuplicateTest(BulkTestCase):

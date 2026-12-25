@@ -34,11 +34,13 @@ apart: the flow, the transport and the proof.
   can only say what the socket got.
 * A separate validator (:func:`set_deposit_validator`, module-level, never
   whitelisted) applies the confirmed response contract to that raw answer.
-  :func:`validate_deposit_answer` — non-whitelisted too — runs it and is the
-  **only** caller of
-  :func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`: it builds a
-  :class:`DepositProof` from a validated acceptance, and that proof, not the
-  adapter, is what produces ``Déclaré``.
+  :func:`validate_deposit_answer` — non-whitelisted too — runs it, builds a
+  :class:`DepositProof` from a validated acceptance, and transmits **that
+  object** to :func:`confirm_deposit`, the dedicated non-whitelisted step that
+  verifies the proof and only then delegates to
+  :func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`. The proof the
+  validator builds is the proof the confirmation checks: it is never built and
+  then ignored, and the adapter, not the validator, is what cannot declare.
 
 Both are absent by default, which is the state of a bench whose subscriber
 account and accepted-response schema are not confirmed: every item then answers
@@ -377,6 +379,14 @@ def _sheets_within(start: str, end: str) -> dict:
 	the Python fallback could not rescue them. ``end_date`` is not a required
 	field of ``Timesheet``, so this is the normal case, not an edge one.
 
+	The filter is the canonical nested form Frappe parses —
+	``[condition, "and", [condition, "or", condition]]`` — and not
+	``["or", [condition, condition]]``, which ``_parse_nested_filters`` refuses:
+	a group starts with a condition, so a leading ``"or"`` would reach
+	``apply_list_filters`` as the clause ``["or", [...]]`` and Frappe would refuse
+	the fieldname ``"or"``. The syntax is pinned by the harness, which runs the
+	clauses through a transcription of the server's own parser.
+
 	The overlap is then checked again, in Python and inclusive, so the bound is
 	proven rather than inferred from the operator a database happens to support
 	— and a sheet without an end date counts as a one-day window at its start.
@@ -389,12 +399,11 @@ def _sheets_within(start: str, end: str) -> dict:
 			"Timesheet",
 			filters=[
 				["Timesheet", "start_date", "<=", end],
+				"and",
 				[
+					["Timesheet", "end_date", ">=", start],
 					"or",
-					[
-						["Timesheet", "end_date", ">=", start],
-						["Timesheet", "end_date", "is", "not set"],
-					],
+					["Timesheet", "end_date", "is", "not set"],
 				],
 			],
 			fields=["name", "docstatus", "employee", "company", "start_date", "end_date"],
@@ -503,9 +512,10 @@ class DepositProof:
 	"""The server-side proof that one response was validated and confirmed.
 
 	It is built by :func:`validate_deposit_answer` alone, after the validator
-	accepted the raw response, and it is what makes a declaration ``Déclaré``.
-	An adapter cannot manufacture one: the token is module-private and
-	:func:`_is_deposit_proof` checks its identity.
+	accepted the raw response, and it is verified by :func:`confirm_deposit`
+	before any write. An adapter cannot manufacture one: the token is
+	module-private and :func:`_is_deposit_proof` checks its identity, so a
+	look-alike class, a foreign instance or a hand-made token is refused.
 	"""
 
 	__slots__ = ("_token", "reference")
@@ -586,20 +596,21 @@ def deposit_validator():
 
 
 def validate_deposit_answer(response, doc=None):
-	"""Validate a raw response and confirm the declaration. Not whitelisted.
+	"""Validate a raw response, build the proof, and confirm through it.
 
-	The **only** caller of
-	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration` outside the
-	controller itself, and a server-side one: nothing here can be reached from a
-	request. It applies the installed validator to the raw response, builds the
-	:class:`DepositProof` from a validated acceptance, and only then asks the
-	controller to store ``Déclaré`` — the save, the line projection and the
-	promotion of the parent sheet are the controller's own workflow.
+	The **only** path to ``Déclaré`` outside the controller itself, and a
+	server-side one: nothing here can be reached from a request. It applies the
+	installed validator to the raw response, builds the :class:`DepositProof` from
+	a validated acceptance, and hands **that very object** to
+	:func:`confirm_deposit`, which verifies it before delegating to
+	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`. A proof built and then
+	discarded would be no proof at all, so the object the validator produced is
+	the one the confirmation receives.
 
-	Returns the proof it built, or ``None`` when there is nothing to write: no
+	Returns the proof it built, so a caller — and a test — can tell the proof that
+	was transmitted from the one that was not. ``None`` means **no write**: no
 	validator installed, a response that is not a :class:`DepositResponse`, or a
-	verdict that is not ``accepted is True``. A ``None`` means **no write**, for
-	every one of those cases.
+	verdict that is not ``accepted is True``.
 	"""
 
 	validator = deposit_validator()
@@ -615,6 +626,26 @@ def validate_deposit_answer(response, doc=None):
 		return None
 
 	proof = DepositProof(_PROOF_TOKEN, verdict.reference)
+	return confirm_deposit(doc, proof)
+
+
+def confirm_deposit(doc, proof):
+	"""Confirm one declaration from a validated deposit proof. Not whitelisted.
+
+	The dedicated server-side step the deposit proof needs: it verifies the proof
+	it is handed — the module-private token, not a name or a truthy value — and
+	only then delegates to
+	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`, which requires its own
+	:data:`~hrms.hr.doctype.dpae.dpae.DECLARATION_CONFIRMATION` token. Both tokens
+	stay inside the process: neither is a parameter, a return value or a log line,
+	and no caller can assemble either.
+
+	A forged proof — another module's object, a look-alike class, the real class
+	built on a token the caller made up, ``None`` — is refused *before* anything
+	is written, so the declaration keeps the status it had. Returns the proof it
+	verified, which is the one it received.
+	"""
+
 	if not _is_deposit_proof(proof):
 		_throw("status", _("la preuve de déclaration côté serveur est invalide"))
 

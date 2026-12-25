@@ -19,6 +19,12 @@ What the double does and does not do:
   A save the double refuses reaches neither, so a projection written from
   ``on_update`` is proven to be gated on the persistence, and a test can show
   what a projection hidden in ``validate`` would have written instead;
+* it evaluates a list filter through :mod:`frappe_filter_syntax`, a transcription
+  of ``frappe/database/query.py``: the canonical nested form, the refusal of a
+  ``["or", [...]]`` group whose first element is not a condition, the refusal of
+  a fieldname the DocType does not declare, and the SQL semantics of a comparison
+  against a missing column. A query the server would throw on fails here instead
+  of passing green;
 * it stores rows in memory only, with no database, no permission cache and no
   network. ``frappe.db``, ``frappe.throw``, ``frappe.only_for``,
   ``frappe.has_permission``, ``frappe.new_doc``, ``frappe.get_doc`` and
@@ -58,9 +64,10 @@ import importlib
 import importlib.util
 import json
 import os
-import re
 import sys
 import types
+
+import frappe_filter_syntax as filter_syntax
 
 DPAE_DOCTYPE = "DPAE"
 ETABLISSEMENT_DOCTYPE = "Etablissement"
@@ -81,6 +88,50 @@ CONTROLLER_PATHS = {
 CONTROLLER_MODULES = {
 	DPAE_DOCTYPE: "dpae_doctype_under_test",
 	ETABLISSEMENT_DOCTYPE: "etablissement_doctype_under_test",
+}
+
+#: The columns a filter may name on the DocTypes the harness has no JSON for.
+#: A DocType JSON is authoritative when the harness holds one; these are the real
+#: columns of the ERPNext DocTypes the fixtures stand for, so a filter on
+#: ``Timesheet.end_date`` is accepted here as it is on a bench — and a fieldname
+#: outside them, such as ``"or"``, is refused there as it is here.
+FILTER_FIELDS = {
+	"Timesheet": {
+		"name",
+		"employee",
+		"employee_name",
+		"company",
+		"start_date",
+		"end_date",
+		"status",
+		"salary_slip",
+		"total_hours",
+	},
+	"Timesheet Detail": {
+		"name",
+		"activity_type",
+		"from_time",
+		"to_time",
+		"hours",
+		"project",
+		"sales_order",
+		"status",
+		"description",
+		"is_billable",
+	},
+	"Employee": {
+		"name",
+		"employee_name",
+		"first_name",
+		"last_name",
+		"gender",
+		"date_of_birth",
+		"company",
+		"status",
+		"user_id",
+	},
+	"Company": {"name", "company_name", "default_currency", "country"},
+	"Sales Order": {"name", "customer", "company", "transaction_date", "status"},
 }
 
 #: The historical single-DocType entry points stay: ``dpae.json`` and ``dpae.py``.
@@ -214,178 +265,54 @@ def _is_masked(value) -> bool:
 class FakeDB:
 	"""The ``frappe.db`` surface the controllers are allowed to use."""
 
-	#: The operators :meth:`_match_field` evaluates. A filter carrying any other
-	#: operator raises instead of matching: a double more permissive than the
-	#: database would let a query the server would refuse pass here.
-	OPERATORS = frozenset(
-		{
-			"=",
-			"==",
-			"!=",
-			"<>",
-			"<",
-			"<=",
-			">",
-			">=",
-			"in",
-			"not in",
-			"is",
-			"is not",
-			"like",
-			"not like",
-			"between",
-		}
-	)
+	#: The operators the filter transcription accepts, mirrored so a test can
+	#: pin the set without reaching into the module's private names.
+	OPERATORS = filter_syntax.OPERATORS
 
 	def __init__(self, store):
 		self.store = store
 
-	def _matches(self, row, filters) -> bool:
-		"""Evaluate the filter shapes Frappe accepts against one stored row.
+	def _fields_of(self, doctype) -> frozenset:
+		"""The fieldnames a filter may name on ``doctype``.
 
-		``frappe.get_all`` accepts a mapping of field → value, a list of clauses
-		``[field, operator, value]`` or ``[doctype, field, operator, value]`` and
-		the groups ``["or", [...]]`` / ``["and", [...]]``. The double evaluates
-		them with the semantics of the database, and one in particular: a
-		comparison against a missing column is **never** true, exactly as
-		``NULL >= x`` is never true in SQL. A period filter that forgot its
-		``is not set`` branch therefore loses those rows here too, instead of
-		being rescued by a Python fallback the database would never have reached.
+		The metadata when the harness holds it — the real DocType JSON — else the
+		columns the seeded rows carry, which is the only schema the double owns
+		for ``Timesheet`` and its child table. A fieldname outside that set is one
+		Frappe would refuse to filter on, and the transcription refuses it too.
+		"""
+
+		names = set(filter_syntax.DEFAULT_FIELDS) | set(FILTER_FIELDS.get(doctype, ()))
+		meta = self.store.metadata.get(doctype)
+		if meta:
+			for field in meta.get("fields") or []:
+				if field.get("fieldname"):
+					names.add(field["fieldname"])
+			if meta.get("field_order"):
+				names.update(meta["field_order"])
+		for row in self._rows(doctype).values():
+			names.update(row.keys())
+		return frozenset(names)
+
+	def _matches(self, doctype, row, filters) -> bool:
+		"""Evaluate a filter exactly as Frappe parses it, then as SQL compares it.
+
+		The syntax comes from :mod:`frappe_filter_syntax`, a transcription of
+		``frappe/database/query.py``: a nested group starts with a condition, so
+		``["or", [...]]`` is refused here as it is there, and a clause naming a
+		field the DocType does not declare is refused too. A double more
+		permissive than the server would let a query it throws on pass green.
+
+		The semantics are the database's, and one in particular: a comparison
+		against a missing column is **never** true, exactly as ``NULL >= x`` is
+		never true in SQL. A period filter that forgot its ``is not set`` branch
+		therefore loses those rows here too, instead of being rescued by a Python
+		fallback the database would never have reached.
 		"""
 
 		if not filters:
 			return True
-		if isinstance(filters, dict):
-			return self._match_mapping(row, filters)
-		if isinstance(filters, str):
-			return str(row.get("name")) == filters.strip()
-		for clause in filters:
-			if not self._match_clause(row, clause):
-				return False
-		return True
-
-	def _match_mapping(self, row, filters) -> bool:
-		for field, expected in filters.items():
-			if (
-				isinstance(expected, (tuple, list))
-				and expected
-				and isinstance(expected[0], str)
-				and expected[0].strip().lower() in self.OPERATORS
-			):
-				if not self._match_field(row, field, expected[0].strip().lower(), expected[1]):
-					return False
-			elif not self._match_field(row, field, "=", expected):
-				return False
-		return True
-
-	def _match_clause(self, row, clause) -> bool:
-		if isinstance(clause, dict):
-			return self._match_mapping(row, clause)
-		if not isinstance(clause, (list, tuple)) or not clause:
-			raise TypeError(f"unsupported filter clause: {clause!r}")
-
-		head = str(clause[0]).strip().lower()
-		if head in ("or", "and"):
-			if len(clause) < 2 or not isinstance(clause[1], (list, tuple)):
-				raise TypeError(f"empty {head} group: {clause!r}")
-			results = [self._match_clause(row, sub) for sub in clause[1]]
-			return any(results) if head == "or" else all(results)
-
-		if len(clause) >= 4:
-			operator, value = clause[2], clause[3]
-			field = clause[1]
-		elif len(clause) == 3:
-			field, operator, value = clause
-		elif len(clause) == 2:
-			field, operator, value = clause[0], "=", clause[1]
-		else:
-			raise TypeError(f"unsupported filter clause: {clause!r}")
-		return self._match_field(row, str(field), str(operator).strip().lower(), value)
-
-	def _match_field(self, row, field, operator, value) -> bool:
-		actual = row.get(field)
-
-		if operator in ("is", "is not"):
-			wanted = str(value).strip().lower()
-			if wanted == "set":
-				answer = actual not in (None, "")
-			elif wanted == "not set":
-				answer = actual in (None, "")
-			else:
-				raise ValueError(f"unsupported is filter: {value!r}")
-			return answer if operator == "is" else not answer
-
-		if operator == "in":
-			return actual in (value or [])
-		if operator == "not in":
-			return actual not in (value or [])
-		if operator in ("like", "not like"):
-			answer = self._like(actual, value)
-			return answer if operator == "like" else not answer
-		if operator == "between":
-			low, high = value
-			return (
-				actual is not None
-				and self._compare(actual, low) >= 0
-				and self._compare(actual, high) <= 0
-			)
-		if operator in ("<", "<=", ">", ">="):
-			if actual in (None, ""):
-				# SQL NULL: a comparison against a missing value is never true.
-				return False
-			order = self._compare(actual, value)
-			return {
-				"<": order < 0,
-				"<=": order <= 0,
-				">": order > 0,
-				">=": order >= 0,
-			}[operator]
-
-		if operator in ("=", "=="):
-			return actual == value
-		if operator in ("!=", "<>"):
-			return actual != value
-		raise ValueError(f"unsupported filter operator: {operator!r}")
-
-	@staticmethod
-	def _coerce(value):
-		"""Read an ISO date text as a date, so bounds order like a date column."""
-
-		if isinstance(value, (datetime.date, datetime.datetime)):
-			return value
-		if isinstance(value, str):
-			text = value.strip()
-			if len(text) >= 10 and text[4] == "-" and text[7] == "-":
-				try:
-					return datetime.date.fromisoformat(text[:10])
-				except ValueError:
-					return text
-		return value
-
-	@classmethod
-	def _compare(cls, left, right) -> int:
-		a, b = cls._coerce(left), cls._coerce(right)
-		if isinstance(a, datetime.date) != isinstance(b, datetime.date):
-			# One side is a date, the other is not: compare their ISO text.
-			a, b = str(a), str(b)
-		if a == b:
-			return 0
-		return 1 if a > b else -1
-
-	def _like(self, actual, pattern) -> bool:
-		"""``LIKE`` with ``%`` and ``_`` wildcards, case-insensitive as in MySQL."""
-
-		if actual in (None, ""):
-			return False
-		regex = []
-		for char in str(pattern):
-			if char == "%":
-				regex.append(".*")
-			elif char == "_":
-				regex.append(".")
-			else:
-				regex.append(re.escape(char))
-		return re.fullmatch("".join(regex), str(actual), re.IGNORECASE | re.DOTALL) is not None
+		tree = filter_syntax.parse(filters, fields=self._fields_of(doctype))
+		return filter_syntax.evaluate(tree, row)
 
 	def _rows(self, doctype):
 		return self.store.tables.get(doctype, {})
@@ -393,7 +320,7 @@ class FakeDB:
 	def _find(self, doctype, name):
 		if isinstance(name, dict):
 			for row in self._rows(doctype).values():
-				if self._matches(row, name):
+				if self._matches(doctype, row, name):
 					return row
 			return None
 		return self._rows(doctype).get(name)
@@ -415,7 +342,7 @@ class FakeDB:
 		if isinstance(filters, str):
 			return filters if filters in self._rows(doctype) else None
 		for name, row in self._rows(doctype).items():
-			if self._matches(row, filters or {}):
+			if self._matches(doctype, row, filters or {}):
 				return name
 		return None
 
@@ -423,7 +350,7 @@ class FakeDB:
 		#: What the controller asked for, kept so a test can prove the shape of
 		#: the query — a ``NULL`` branch really sent, not a Python fallback.
 		self.store.queries.append((doctype, filters))
-		rows = [row for row in self._rows(doctype).values() if self._matches(row, filters or {})]
+		rows = [row for row in self._rows(doctype).values() if self._matches(doctype, row, filters or {})]
 		limit = kwargs.get("limit_page_length")
 		if limit:
 			rows = rows[: int(limit)]

@@ -213,12 +213,16 @@ class BaseBehaviourTest(unittest.TestCase):
 
 		import inspect
 
-		self.assertNotIn("confirm_declaration(", inspect.getsource(BULK.deposit_dpae_batch))
-		self.assertNotIn("confirm_declaration(", inspect.getsource(BULK._deposit_one))
-		self.assertIn(
-			"confirm_declaration(doc, DECLARATION_CONFIRMATION)",
+		for source in (
+			inspect.getsource(BULK.deposit_dpae_batch),
+			inspect.getsource(BULK._deposit_one),
 			inspect.getsource(BULK.validate_deposit_answer),
-		)
+		):
+			self.assertNotIn("confirm_declaration(", source)
+		self.assertIn("confirm_deposit(doc, proof)", inspect.getsource(BULK.validate_deposit_answer))
+		step = inspect.getsource(BULK.confirm_deposit)
+		self.assertIn("_is_deposit_proof(proof)", step)
+		self.assertIn("confirm_declaration(doc, DECLARATION_CONFIRMATION)", step)
 
 
 class RedRunTest(unittest.TestCase):
