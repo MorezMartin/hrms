@@ -1,0 +1,269 @@
+# License: GNU General Public License v3. See license.txt
+
+"""Offline support for the DPAE test suite.
+
+Two jobs:
+
+* load ``hrms/hr/dpae`` by path, without importing the ``hrms`` package (whose
+  ``__init__`` requires Frappe) — this is what proves the socle has no Frappe
+  dependency;
+* provide a real HTTP server bound to ``127.0.0.1`` so the transport tests use an
+  actual socket, real headers and real gzip bytes instead of a tolerant mock.
+
+Every value below is fictive. The SIRET, NIR and address values are the ones of
+the public ``FR_DUE_Upload`` example of the guide NAT/5492, and the password and
+token are obvious placeholders — no real credential, no real employee data.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import os
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+PACKAGE_DIR = os.path.dirname(TESTS_DIR)
+PACKAGE_NAME = "dpae_under_test"
+
+FAKE_TOKEN = "jeton-fictif-loopback"
+FAKE_PASSWORD = "mot-de-passe-fictif-loopback"
+
+#: Path of the authentication resource, which is a full URL (not a base + path).
+AUTH_PATH = "/authentifier_dpae"
+
+_loaded_module = None
+
+
+def load_package():
+	"""Import the DPAE package by file path, under a neutral module name."""
+
+	global _loaded_module
+	if _loaded_module is not None:
+		return _loaded_module
+
+	spec = importlib.util.spec_from_file_location(
+		PACKAGE_NAME,
+		os.path.join(PACKAGE_DIR, "__init__.py"),
+		submodule_search_locations=[PACKAGE_DIR],
+	)
+	module = importlib.util.module_from_spec(spec)
+	sys.modules[PACKAGE_NAME] = module
+	spec.loader.exec_module(module)
+	_loaded_module = module
+	return module
+
+
+# --- fictive fixtures --------------------------------------------------------
+
+
+def fictional_dues():
+	"""A complete declaration built from the public example values."""
+
+	dpae = load_package()
+	return dpae.DpaeDues(
+		employer=dpae.Employer(
+			siret="99999999999999",
+			ape_code="8110Z",
+			urssaf_code="257",
+			street_designation="44 rue DES TEST",
+			town="CAEN",
+			postal_code="14000",
+			phone_number="0000000000",
+		),
+		employee_groups=[
+			dpae.EmployeeGroup(
+				employee=dpae.Employee(
+					surname="TEST",
+					christian_name="Alain",
+					sex_code="1",
+					nir="1000000000000",
+					nir_key="99",
+					birth_date="1970-01-01",
+					birth_town="PARIS",
+					birth_department_code="75",
+				),
+				contract=dpae.Contract(
+					start_date="2015-07-17",
+					start_time="12:30:00",
+					nature_code="CDI",
+					health_service_code="387",
+					end_date="2015-09-15",
+				),
+			)
+		],
+	)
+
+
+def fictional_config(base_url: str, **overrides):
+	"""A configuration pointing every endpoint at ``base_url``."""
+
+	dpae = load_package()
+	values = {
+		"siret": "99999999999999",
+		"nom": "FICTIF",
+		"prenom": "Camille",
+		"motdepasse": FAKE_PASSWORD,
+		"service": dpae.SERVICE_DIRECT,
+		"auth_url": f"{base_url}{AUTH_PATH}",
+		"deposit_url": base_url,
+		"consult_url": base_url,
+		"download_url": base_url,
+		"timeout": 10.0,
+	}
+	values.update(overrides)
+	return dpae.DpaeConfig(**values)
+
+
+# --- loopback HTTP server ----------------------------------------------------
+
+
+class LoopbackServer:
+	"""A real HTTP server on 127.0.0.1 that records every request it receives.
+
+	Queued answers are consumed in order; once the queue is empty the server
+	answers ``200`` with an empty body.
+	"""
+
+	def __init__(self):
+		self.requests: list[dict] = []
+		self._responses: list[tuple[int, dict, bytes]] = []
+		owner = self
+
+		class Handler(BaseHTTPRequestHandler):
+			protocol_version = "HTTP/1.1"
+
+			def do_POST(self):
+				owner._handle(self)
+
+			def do_GET(self):
+				owner._handle(self)
+
+			def log_message(self, *args):
+				pass
+
+		self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+		self.port = self._httpd.server_address[1]
+		self._thread = threading.Thread(
+			target=self._httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+		)
+
+	def __enter__(self):
+		self._thread.start()
+		return self
+
+	def __exit__(self, *exc_info):
+		self.stop()
+		return False
+
+	@property
+	def base_url(self) -> str:
+		return f"http://127.0.0.1:{self.port}"
+
+	def queue(self, status: int = 200, body: bytes = b"", headers: dict | None = None) -> None:
+		self._responses.append((status, headers or {}, body))
+
+	def stop(self) -> None:
+		self._httpd.shutdown()
+		self._httpd.server_close()
+		self._thread.join(timeout=5)
+
+	def _handle(self, handler: BaseHTTPRequestHandler) -> None:
+		length = int(handler.headers.get("Content-Length") or 0)
+		body = handler.rfile.read(length) if length else b""
+		self.requests.append(
+			{
+				"method": handler.command,
+				"path": handler.path,
+				"headers": {key.lower(): value for key, value in handler.headers.items()},
+				"body": body,
+			}
+		)
+		status, headers, payload = self._responses.pop(0) if self._responses else (200, {}, b"")
+		handler.send_response(status)
+		for key, value in headers.items():
+			handler.send_header(key, value)
+		handler.send_header("Content-Length", str(len(payload)))
+		handler.end_headers()
+		handler.wfile.write(payload)
+
+
+# --- external network guard --------------------------------------------------
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", ""})
+
+#: Hosts for which a connection was attempted and refused by the guard.
+BLOCKED_ATTEMPTS: list[str] = []
+
+_guard_installed = False
+
+
+def install_external_network_guard() -> list[str]:
+	"""Refuse every non-loopback connection for the rest of the process.
+
+	Used to prove the whole suite stays offline: tests that would reach
+	``urssaf.fr`` or any other host fail loudly instead of silently succeeding.
+	Returns the list that collects blocked hosts.
+	"""
+
+	global _guard_installed
+	if _guard_installed:
+		return BLOCKED_ATTEMPTS
+	_guard_installed = True
+
+	real_connect = socket.socket.connect
+	real_getaddrinfo = socket.getaddrinfo
+	real_create_connection = socket.create_connection
+
+	def _allowed(host) -> bool:
+		return not isinstance(host, str) or host in LOOPBACK_HOSTS
+
+	def guarded_connect(self, address):
+		host = address[0] if isinstance(address, tuple) else address
+		if not _allowed(host):
+			BLOCKED_ATTEMPTS.append(str(host))
+			raise AssertionError(f"external network access refused during tests: {host}")
+		return real_connect(self, address)
+
+	def guarded_getaddrinfo(host, port, *args, **kwargs):
+		if not _allowed(host):
+			BLOCKED_ATTEMPTS.append(str(host))
+			raise AssertionError(f"external DNS resolution refused during tests: {host}")
+		return real_getaddrinfo(host, port, *args, **kwargs)
+
+	def guarded_create_connection(address, *args, **kwargs):
+		host = address[0] if isinstance(address, tuple) else address
+		if not _allowed(host):
+			BLOCKED_ATTEMPTS.append(str(host))
+			raise AssertionError(f"external network access refused during tests: {host}")
+		return real_create_connection(address, *args, **kwargs)
+
+	socket.socket.connect = guarded_connect
+	socket.getaddrinfo = guarded_getaddrinfo
+	socket.create_connection = guarded_create_connection
+	return BLOCKED_ATTEMPTS
+
+
+@contextlib.contextmanager
+def capture_logs(logger_name: str = "hrms.hr.dpae"):
+	"""Collect formatted log lines emitted while the block runs."""
+
+	import logging
+
+	records: list[str] = []
+
+	class Collector(logging.Handler):
+		def emit(self, record):
+			records.append(record.getMessage())
+
+	logger = logging.getLogger(logger_name)
+	handler = Collector()
+	logger.addHandler(handler)
+	logger.setLevel(logging.DEBUG)
+	try:
+		yield records
+	finally:
+		logger.removeHandler(handler)

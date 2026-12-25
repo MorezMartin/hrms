@@ -1,0 +1,169 @@
+# License: GNU General Public License v3. See license.txt
+
+"""Build the DPAE XML flow (``FR_DUE_Upload``).
+
+The document reproduces the element names, prefixes, namespace declarations and
+nesting order of the official example shipped with the guide NAT/5492 (October
+2021) and declares ``ISO-8859-1``. It is written by hand rather than through
+:mod:`xml.etree` because the official example declares seven namespace prefixes
+while only four are used by elements: ``ElementTree`` would silently drop the
+unused declarations and change the document identity.
+
+No value is invented: a missing ``None``/blank field simply produces no element,
+and :func:`build_dpae_xml` refuses to render a declaration that local validation
+rejects.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from xml.sax.saxutils import escape, quoteattr
+
+from .constants import (
+	MODE_INDICATORS,
+	MODE_TEST,
+	MODES,
+	NAMESPACES,
+	REAL_INDICATOR,
+	ROOT_ELEMENT,
+	TEST_INDICATOR_TAG,
+	XML_DECLARATION,
+	XML_ENCODING,
+)
+from .errors import DpaeConfigError, DpaeValidationError, ValidationIssue
+from .models import DpaeDues
+from .validation import validate_dues
+
+INDENT = "   "
+
+
+def _is_blank(value) -> bool:
+	return value is None or (isinstance(value, str) and not value.strip())
+
+
+class _Writer:
+	"""Minimal indented emitter that drops empty blocks instead of emitting them."""
+
+	def __init__(self, depth: int = 0):
+		self.depth = depth
+		self.lines: list[str] = []
+
+	@contextmanager
+	def block(self, name: str):
+		sub = _Writer(depth=self.depth + 1)
+		yield sub
+		if sub.lines:
+			self.lines.append(f"{INDENT * self.depth}<{name}>")
+			self.lines.extend(sub.lines)
+			self.lines.append(f"{INDENT * self.depth}</{name}>")
+
+	def leaf(self, name: str, value) -> None:
+		if _is_blank(value):
+			return
+		self.lines.append(f"{INDENT * self.depth}<{name}>{escape(str(value))}</{name}>")
+
+
+def indicator_for_mode(mode: str) -> str:
+	"""Return the test indicator for ``mode``.
+
+	Only the two literal strings ``"test"`` and ``"real"`` are accepted. Anything
+	else — ``"120"``, ``"REAL"``, ``None`` — is rejected so that the real
+	indicator can never be reached through a truthy value or a near-miss.
+	"""
+
+	if not isinstance(mode, str) or mode not in MODES:
+		raise DpaeConfigError(
+			f"unknown DPAE mode {mode!r}: expected exactly one of {MODES}; "
+			"the real indicator requires the explicit mode 'real'"
+		)
+	return MODE_INDICATORS[mode]
+
+
+def payload_is_real_mode(payload: bytes | str) -> bool:
+	"""True when ``payload`` carries the real indicator (``120``)."""
+
+	text = payload.decode(XML_ENCODING, "replace") if isinstance(payload, bytes) else payload
+	compact = "".join(text.split())
+	return f"<{TEST_INDICATOR_TAG}>{REAL_INDICATOR}</{TEST_INDICATOR_TAG}>" in compact
+
+
+def _root_attributes() -> str:
+	return " ".join(f"xmlns:{prefix}={quoteattr(uri)}" for prefix, uri in NAMESPACES)
+
+
+def _write_employer(writer: _Writer, employer) -> None:
+	with writer.block("FR_Employer") as employer_writer:
+		with employer_writer.block("FR_EmployerIdentity") as identity:
+			identity.leaf("rxorg:FR_Organization.SIRET.Identifier", employer.siret)
+			identity.leaf("rxorg:FR_Organization.APE.Code", employer.ape_code)
+		employer_writer.leaf("FR_Employer.URSSAF.Code", employer.urssaf_code)
+		with employer_writer.block("FR_EmployerAddress") as address:
+			address.leaf("rxpadr:FR_PostalAddress.StreetDesignation.Text", employer.street_designation)
+			address.leaf("rxpadr:FR_PostalAddress.Town.Text", employer.town)
+			address.leaf("rxpadr:FR_PostalAddress.Postal.Code", employer.postal_code)
+		with employer_writer.block("FR_EmployerContact") as contact:
+			with contact.block("FR_PhoneNumber") as phone:
+				phone.leaf("rxphadr:FR_PhoneAddress.PhoneNumber.Text", employer.phone_number)
+
+
+def _write_employee(writer: _Writer, employee) -> None:
+	with writer.block("FR_Employee") as employee_writer:
+		with employee_writer.block("FR_EmployeeIdentity") as identity:
+			identity.leaf("rxpers:FR_PersonIdentity.Surname.Text", employee.surname)
+			identity.leaf("rxpers:FR_PersonIdentity.ChristianName.Text", employee.christian_name)
+			identity.leaf("rxpers:FR_PersonIdentity.Sex.Code", employee.sex_code)
+			with identity.block("rxpers:FR_NNI") as nni:
+				nni.leaf("rxpers:FR_NNI.NIR.Identifier", employee.nir)
+				nni.leaf("rxpers:FR_NNI.NIRKey.Text", employee.nir_key)
+			with identity.block("rxpers:FR_Birth") as birth:
+				birth.leaf("rxpers:FR_Birth.Date", employee.birth_date)
+				birth.leaf("rxpers:FR_Birth.Town.Text", employee.birth_town)
+		with employee_writer.block("FR_EmployeeComplement") as complement:
+			complement.leaf("FR_EmployeeComplement.Birth_Department.Code", employee.birth_department_code)
+
+
+def _write_contract(writer: _Writer, contract) -> None:
+	with writer.block("FR_Contract") as contract_writer:
+		contract_writer.leaf("FR_Contract.StartContract.Date", contract.start_date)
+		contract_writer.leaf("FR_Contract.StartContract.Time", contract.start_time)
+		contract_writer.leaf("FR_Contract.EndContract.Date", contract.end_date)
+		contract_writer.leaf("FR_Contract.Nature.Code", contract.nature_code)
+		contract_writer.leaf("FR_Contract.HealthService.Text", contract.health_service_code)
+
+
+def build_dpae_xml(dues: DpaeDues, mode: str = MODE_TEST) -> bytes:
+	"""Render ``dues`` as an ``FR_DUE_Upload`` document encoded in ISO-8859-1.
+
+	``mode`` defaults to ``"test"``. Passing ``"real"`` is the only way to emit
+	the real indicator ``120``; any other value raises
+	:class:`~hrms.hr.dpae.errors.DpaeConfigError`. A declaration with validation
+	issues raises :class:`~hrms.hr.dpae.errors.DpaeValidationError` and renders
+	nothing.
+	"""
+
+	indicator = indicator_for_mode(mode)
+
+	issues = validate_dues(dues)
+	if issues:
+		raise DpaeValidationError(issues)
+
+	writer = _Writer()
+	writer.lines.append(f"<{ROOT_ELEMENT} {_root_attributes()}>")
+	writer.depth = 1
+	writer.leaf(TEST_INDICATOR_TAG, indicator)
+	with writer.block("FR_DuesGroup") as dues_group:
+		_write_employer(dues_group, dues.employer)
+		for group in dues.employee_groups:
+			with dues_group.block("FR_EmployeeGroup") as employee_group:
+				_write_employee(employee_group, group.employee)
+				_write_contract(employee_group, group.contract)
+	writer.depth = 0
+	writer.lines.append(f"</{ROOT_ELEMENT}>")
+
+	document = f"{XML_DECLARATION}\n" + "\n".join(writer.lines) + "\n"
+	try:
+		return document.encode(XML_ENCODING)
+	except UnicodeEncodeError as exc:
+		raise DpaeValidationError(
+			[ValidationIssue("document", f"value cannot be encoded in {XML_ENCODING}: {exc.reason}")]
+		) from exc
