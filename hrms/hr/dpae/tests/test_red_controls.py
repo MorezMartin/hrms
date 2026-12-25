@@ -1,10 +1,11 @@
 # License: GNU General Public License v3. See license.txt
 
-"""Red controls: each test pins a defect of the previous delivery (``ab674a5``).
+"""Red controls: each test pins a defect of a previous delivery.
 
-Every test here **fails on commit ab674a5** — the delivery rejected by the
-architect — and passes on the corrected one. Read as a list, they say what used
-to be wrong:
+The controls written against the delivery rejected by the architect **fail on
+commit ab674a5**; the last three classes each carry a control that **fails on
+commit 3aa4707**, the delivery this change corrects. All of them pass on the
+current package. Read as a list, they say what used to be wrong:
 
 * ``CONTRACT_TYPE_LABELS`` mapped ``1`` to CDI and ``2`` to CDD, the reverse of
   NAT/5491, and the message shown to an operator repeated the inversion;
@@ -22,7 +23,15 @@ to be wrong:
 * the occupational health service accepted digits only, so the documented
   ``MT01``/``MT999`` markers were refused;
 * the deposit gate searched a substring, so a namespaced real indicator slipped
-  through, and a malformed or ambiguous document was read as "test" and sent.
+  through, and a malformed or ambiguous document was read as "test" and sent;
+* the birthplace field of the NIR was read as a two-digit department followed by
+  three commune digits whatever the case, so an overseas department was compared
+  with the ``97`` prefix of the NIR and ``975`` passed for a declared ``971``;
+* no request stated ``Accept-Encoding``, so ``urllib`` added ``identity`` and the
+  gzip answers documented by the guide were never offered;
+* ``NAT5491_FIELDS_WITHOUT_XML_ELEMENT`` listed fields no available source
+  mandates — including a "NIR in a single element" entry contradicting the two
+  documented ``FR_NNI`` elements.
 
 They are replayed against the previous implementation with
 ``DPAE_PACKAGE_DIR=<old package> python3 -m unittest test_red_controls -v``; the
@@ -483,6 +492,104 @@ class TestRedHttpGuards(unittest.TestCase):
 		self.server.queue(200, bomb, {"Content-Encoding": "gzip"})
 		with self.assertRaises(response_error):
 			client.list_returns_by_declarant("20260105123000")
+
+
+class TestRedDomNirDepartment(unittest.TestCase):
+	"""An overseas NIR carries a three-digit department, not its ``97`` prefix."""
+
+	def test_a_three_digit_department_is_accepted(self):
+		# Acceptance anchor: the form the amended contract names for 971.
+		issues = support.issues_of(
+			_employee(
+				nir="1700197150000",
+				nir_key=support.nir_key_for("1700197150000"),
+				birth_department_code="971",
+			)
+		)
+		self.assertEqual(issues, [])
+
+	def test_a_975_nir_does_not_designate_guadeloupe(self):
+		# Red on 3aa4707: departments_agree compared 971 with the 97 prefix, so a
+		# NIR whose department is 975 passed for a declared 971.
+		issues = support.issues_of(
+			_employee(
+				nir="1700197500000",
+				nir_key=support.nir_key_for("1700197500000"),
+				birth_department_code="971",
+			)
+		)
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+
+	def test_the_prefix_is_not_a_department(self):
+		# Red on 3aa4707: departments_agree("97", "971") answered True.
+		self.assertFalse(dpae.departments_agree("97", "971"))
+		self.assertTrue(dpae.departments_agree("971", "971"))
+		self.assertTrue(dpae.departments_agree("2A", "20"))
+
+	def test_the_parser_exposes_the_department_width(self):
+		# Red on 3aa4707: no parser existed, the department was a two-digit group.
+		parse = getattr(dpae, "parse_nir_base", None)
+		self.assertIsNotNone(parse, "parse_nir_base must exist")
+		self.assertEqual(parse("1700197150000")[3], "971")
+		self.assertEqual(parse("1700197500000")[3], "975")
+		self.assertEqual(parse("1700175000000")[3], "75")
+		self.assertEqual(parse("170012A001001")[3], "2A")
+
+
+class TestRedAcceptEncoding(unittest.TestCase):
+	"""Every call announces gzip; ``urllib`` would otherwise send ``identity``."""
+
+	def setUp(self):
+		self.server = support.LoopbackServer().__enter__()
+		self.addCleanup(self.server.__exit__, None, None, None)
+
+	def _client(self):
+		self.server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
+		client = dpae.DpaeClient(support.fictional_config(self.server.base_url))
+		client.authenticate()
+		return client
+
+	def test_authentication_states_gzip(self):
+		# Red on 3aa4707: no Accept-Encoding was set, so urllib sent identity.
+		self._client()
+		self.assertEqual(self.server.requests[0]["headers"].get("accept-encoding"), "gzip")
+
+	def test_deposit_and_get_state_gzip(self):
+		# Red on 3aa4707: same defect on the deposit and on the return services.
+		client = self._client()
+		self.server.queue(200, b"<accuse/>")
+		client.deposit(support.build_flow())
+		self.server.queue(200, b"<retours/>")
+		client.list_returns_by_declarant("20260105123000")
+
+		annotations = [request["headers"].get("accept-encoding") for request in self.server.requests]
+		self.assertEqual(annotations, ["gzip", "gzip", "gzip"])
+
+
+class TestRedNat5491Limits(unittest.TestCase):
+	"""The ``NAT/5491`` limits list carries sourced fields only."""
+
+	def test_the_list_carries_no_unsourced_field(self):
+		# Red on 3aa4707: seven entries, none sourced, among them a "NIR in a single
+		# element" entry that the two documented FR_NNI elements contradict.
+		limits = dpae.NAT5491_FIELDS_WITHOUT_XML_ELEMENT
+		self.assertEqual(len(limits), 2)
+		joined = " ".join(limits).lower()
+		for unsourced in (
+			"un seul élément",
+			"convention collective",
+			"numéro de contrat",
+			"motif de recours",
+			"statut du salarié",
+			"titre de séjour",
+		):
+			with self.subTest(field=unsourced):
+				self.assertNotIn(unsourced, joined)
+
+	def test_the_sourced_fields_are_the_ones_the_contract_relays(self):
+		joined = " ".join(dpae.NAT5491_FIELDS_WITHOUT_XML_ELEMENT).lower()
+		self.assertIn("raison sociale", joined)
+		self.assertIn("type de contrat", joined)
 
 
 if __name__ == "__main__":

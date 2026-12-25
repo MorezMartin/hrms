@@ -95,6 +95,12 @@ MOTDEPASSE_MAX_LENGTH = 30
 #: being materialised in memory. Configurable per account on ``DpaeConfig``.
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
+#: Request encoding stated on every call. ``urllib`` adds
+#: ``Accept-Encoding: identity`` when the caller sets nothing, which would forbid
+#: the gzip answers documented by the guide NAT/5492; the client therefore states
+#: ``gzip`` explicitly instead of leaving the default in place.
+ACCEPT_ENCODING = "gzip"
+
 #: Prefix of the header carrying the token on every call after authentication.
 AUTH_HEADER_PREFIX = "DPAELogin"
 
@@ -163,6 +169,18 @@ NIR_CORSICA_DIGITS = {"2A": "19", "2B": "18"}
 #: Two-letter Corsican departments, refused as a plain two-digit department.
 CORSICA_DEPARTMENTS = ("2A", "2B")
 
+#: Prefixes of the birthplace codes whose department occupies three digits.
+#: INSEE (``https://xml.insee.fr/schema/nir.html``, "rangs 6 à 10") describes the
+#: five-character birthplace as "les deux chiffres du département suivis des trois
+#: chiffres du code commune" in metropolitan France and "les trois chiffres du
+#: département suivi des 2 chiffres de la commune" for a birth overseas, with
+#: ``99`` followed by three country digits for a birth abroad. A metropolitan
+#: department stops at ``95`` (plus ``2A``/``2B``) and ``99`` is the birth-abroad
+#: code, so a birthplace starting with ``97`` or ``98`` cannot be read as a
+#: two-digit department followed by three commune digits: it is the three-digit
+#: department the notice describes.
+OVERSEAS_DEPARTMENT_PREFIXES = ("97", "98")
+
 #: Historic Corsican code: a NIR built before the 1976 recoding carries ``20``
 #: where a contemporary one carries ``2A``/``2B``.
 CORSICA_LEGACY_DEPARTMENT = "20"
@@ -191,15 +209,14 @@ MAX_EMPLOYEES_PER_FLOW = 1
 
 #: ``NAT/5491`` fields that the published ``FR_DUE_Upload`` example does not
 #: represent, so no element name exists for them in the available documents.
-#: They are listed as limits and never invented: the generator writes no element
-#: for them, and a real deposit requires a complete raw flow validated by a
+#: Only fields whose obligation the amended contract relays from ``NAT/5491`` are
+#: listed, and no element is invented for them: the generator writes nothing for
+#: these fields, and a real deposit requires a complete raw flow validated by a
 #: human against the subscriber account.
 NAT5491_FIELDS_WITHOUT_XML_ELEMENT = (
-	"raison sociale de l'employeur (le guide ne publie aucune balise)",
-	"numéro de sécurité sociale complet avec sa clé dans un seul élément",
-	"code de la convention collective",
-	"numéro de contrat de travail",
-	"motif de recours pour un CDD",
-	"statut du salarié (apprenti, stagiaire, etc.)",
-	"numéro de titre de séjour pour un salarié étranger",
+	"raison sociale de l'employeur — obligatoire pour NAT/5491, aucune balise "
+	"publiée dans l'exemple FR_DUE_Upload",
+	"code du type de contrat NAT/5491 (1=CDD, 2=CDI, 3=CTT) — la validation "
+	"l'exige, le XML ne porte que FR_Contract.Nature.Code, dont le vocabulaire "
+	"reste à confirmer",
 )

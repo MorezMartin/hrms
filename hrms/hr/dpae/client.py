@@ -43,6 +43,7 @@ from xml.sax.saxutils import escape
 
 from .config import DpaeConfig
 from .constants import (
+	ACCEPT_ENCODING,
 	AUTH_CONTENT_TYPE,
 	AUTH_FIELDS,
 	AUTH_HEADER_PREFIX,
@@ -245,8 +246,14 @@ class DpaeClient:
 		No redirection is followed (see :class:`_NoRedirectHandler`), and both the
 		received body and its gzip inflation are bounded by
 		``DpaeConfig.max_response_bytes``.
+
+		``Accept-Encoding: gzip`` is stated here, on every call, because
+		``urllib`` otherwise adds ``Accept-Encoding: identity`` — which would
+		forbid the gzip answers the guide NAT/5492 documents.
 		"""
 
+		headers = dict(headers)
+		headers["Accept-Encoding"] = ACCEPT_ENCODING
 		request = urllib.request.Request(url, data=data, headers=headers, method=method)
 		event = method.lower()
 		limit = self.config.max_response_bytes

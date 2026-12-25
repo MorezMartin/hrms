@@ -558,6 +558,52 @@ class TestCompressedResponses(ClientTestCase):
 			client.list_returns_by_declarant("20260105123000")
 
 
+class TestAcceptEncoding(ClientTestCase):
+	"""Every call states ``Accept-Encoding: gzip``, never urllib's ``identity``.
+
+	The guide NAT/5492 documents gzip answers; urllib adds
+	``Accept-Encoding: identity`` to a request that sets no such header, so the
+	annotation is checked on the wire for each service.
+	"""
+
+	def test_authentication_states_gzip(self):
+		self.authenticated_client()
+		self.assertEqual(self.server.requests[0]["headers"].get("accept-encoding"), "gzip")
+
+	def test_deposit_states_gzip(self):
+		client = self.authenticated_client()
+		self.server.queue(200, b"<accuse/>")
+		client.deposit(support.build_flow())
+		self.assertEqual(self.server.requests[1]["headers"].get("accept-encoding"), "gzip")
+
+	def test_every_get_states_gzip(self):
+		client = self.authenticated_client()
+		self.server.queue(200, b"<retours/>")
+		client.list_returns_by_declarant("20260105123000")
+		self.server.queue(200, b"<retours/>")
+		client.list_returns_by_flux("FLUX1")
+		self.server.queue(200, b"<retour/>")
+		client.download_return("FLUX1", "1")
+
+		get_requests = [r for r in self.server.requests if r["method"] == "GET"]
+		self.assertEqual(len(get_requests), 3)
+		for request in get_requests:
+			with self.subTest(path=request["path"]):
+				self.assertEqual(request["headers"].get("accept-encoding"), "gzip")
+
+	def test_no_request_falls_back_to_identity(self):
+		client = self.authenticated_client()
+		self.server.queue(200, b"<accuse/>")
+		client.deposit(support.build_flow())
+		self.server.queue(200, b"<retours/>")
+		client.list_returns_by_declarant("20260105123000")
+
+		for request in self.server.requests:
+			value = request["headers"].get("accept-encoding", "")
+			with self.subTest(path=request["path"]):
+				self.assertNotEqual(value.strip().lower(), "identity")
+
+
 class TestDepositStructuralRefusals(ClientTestCase):
 	"""Root, nesting and multiplicity are checked before any network call."""
 

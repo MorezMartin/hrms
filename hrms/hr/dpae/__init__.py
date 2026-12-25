@@ -32,6 +32,7 @@ from __future__ import annotations
 from .client import DpaeClient, DpaeResponse
 from .config import DpaeConfig, build_endpoint, encode_path_datetime, encode_path_id
 from .constants import (
+	ACCEPT_ENCODING,
 	AUTH_CONTENT_TYPE,
 	AUTH_HEADER_PREFIX,
 	CONCENTRATOR_PORT,
@@ -67,6 +68,7 @@ from .constants import (
 	NIR_LENGTHS,
 	NOM_MAX_LENGTH,
 	NOM_MIN_LENGTH,
+	OVERSEAS_DEPARTMENT_PREFIXES,
 	PRENOM_MAX_LENGTH,
 	PRENOM_MIN_LENGTH,
 	REAL_INDICATOR,
@@ -92,6 +94,7 @@ from .models import Contract, DpaeDues, Employee, EmployeeGroup, Employer
 from .validation import (
 	compute_nir_key,
 	departments_agree,
+	parse_nir_base,
 	resolve_reference_date,
 	shift_years,
 	split_nir,
@@ -100,6 +103,7 @@ from .validation import (
 from .xml_builder import build_dpae_xml, indicator_for_mode, payload_is_real_mode, read_test_indicator
 
 __all__ = [
+	"ACCEPT_ENCODING",
 	"AUTH_CONTENT_TYPE",
 	"AUTH_HEADER_PREFIX",
 	"CONCENTRATOR_PORT",
@@ -135,6 +139,7 @@ __all__ = [
 	"NIR_LENGTHS",
 	"NOM_MAX_LENGTH",
 	"NOM_MIN_LENGTH",
+	"OVERSEAS_DEPARTMENT_PREFIXES",
 	"PRENOM_MAX_LENGTH",
 	"PRENOM_MIN_LENGTH",
 	"REAL_INDICATOR",
@@ -168,6 +173,7 @@ __all__ = [
 	"encode_path_datetime",
 	"encode_path_id",
 	"indicator_for_mode",
+	"parse_nir_base",
 	"payload_is_real_mode",
 	"read_test_indicator",
 	"resolve_reference_date",

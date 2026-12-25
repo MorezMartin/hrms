@@ -76,6 +76,11 @@ Deux garde-fous HTTP sont toujours actifs :
   par défaut) : le corps reçu puis son contenu gonflé sont bornés, une bombe zip
   lève `DpaeResponseError` au lieu d'être matérialisée en mémoire.
 
+Chaque requête annonce `Accept-Encoding: gzip` : `urllib` ajoute sinon
+`Accept-Encoding: identity`, ce qui interdirait les réponses gzip documentées par
+le guide `NAT/5492`. L'en-tête est posé dans le transport, donc présent sur
+l'authentification, le dépôt et les trois `GET`.
+
 ## Utilisation
 
 Les valeurs ci-dessous sont fictives et reprennent l'exemple public `NAT/5492`.
@@ -248,11 +253,11 @@ allow_multiple_employees=False)` couvre l'exemple officiel et les règles
 | `employer.phone_number` | facultatif, encodable en `ISO-8859-1` |
 | `employee.surname`, `employee.christian_name` | présents, sans espace de bord |
 | `employee.sex_code` | `1` ou `2` |
-| `employee.nir` | présent, **13 caractères ou 15** avec la clé ; structure : sexe (1/2), année, mois, département (dont `2A`/`2B`), commune, ordre ; **le sexe, l'année et le mois doivent concorder avec `sex_code` et `birth_date`**, le mois doit être 01–12, et le **département du NIR doit désigner le même département que `birth_department_code`** |
+| `employee.nir` | présent, **13 caractères ou 15** avec la clé ; structure INSEE : sexe (1/2), année, mois, **lieu de naissance (5 caractères)**, ordre (3) — département sur deux chiffres puis commune sur trois en métropole, `2A`/`2B` pour la Corse, **département sur trois chiffres puis commune sur deux dans les DOM** (`971`), `99` puis code pays à l'étranger ; **le sexe, l'année et le mois doivent concorder avec `sex_code` et `birth_date`**, le mois doit être 01–12, et le **département du NIR doit désigner exactement le même département que `birth_department_code`** |
 | `employee.nir_key` | requise si le NIR fait 13 caractères ; **recalculée selon INSEE** et comparée à la valeur fournie (voir ci-dessous) |
 | `employee.birth_date` | date `YYYY-MM-DD` réelle |
 | `employee.birth_town` | présent |
-| `employee.birth_department_code` | **obligatoire** ; `75`, `2A`, `971` ; doit concorder avec le NIR quand le format permet la comparaison |
+| `employee.birth_department_code` | **obligatoire** ; `75`, `2A`, `971` ; comparé **exactement** au département du NIR (un NIR `971` ne vaut pas `97`) |
 | `contract.start_date` | date `YYYY-MM-DD` réelle, dans la fenêtre **±1 an** autour de `declared_on` |
 | `contract.start_time` | `HH:MM` ou `HH:MM:SS`, valeurs dans les bornes |
 | `contract.contract_type` | **`1` (CDD), `2` (CDI) ou `3` (CTT)** |
@@ -266,7 +271,7 @@ allow_multiple_employees=False)` couvre l'exemple officiel et les règles
 `compute_nir_key(base13)` applique la règle publiée par l'INSEE :
 `clé = 97 − (NIR modulo 97)`, en lisant `2A` comme `19` et `2B` comme `18` avant
 le modulo. Exemples : `1700175000000 → 40`, `170012A001001 → 66`,
-`270012B001001 → 43`.
+`270012B001001 → 43`, `1700197150000 → 87` (département `971`, commune `50`).
 
 La validation **recalcule** toujours la clé au lieu de faire confiance à la
 valeur fournie : une clé arbitraire `00`, `01`, `98` ou `99` est refusée dès
@@ -274,13 +279,17 @@ qu'elle diffère de la clé calculée. Le résultat de la règle est toujours da
 `01..97` — `00` et `98`/`99` sont donc structurellement impossibles et ne peuvent
 être que des valeurs erronées.
 
-La cohérence du département n'est comparée que lorsque le format le permet :
+Le département est lu selon la structure INSEE puis comparé **exactement** à
+`birth_department_code` :
 
-- un département à deux chiffres doit être identique (`75` ↔ `75`) ;
-- un département à trois chiffres correspond aux deux premiers du NIR (`971` ↔
-  `97`), le troisième chiffre appartenant au code commune ;
-- `2A`/`2B` doivent désigner la même lettre, et le code historique `20` reste
-  toléré en face d'un NIR `2A`/`2B` (recodage d'avant 1976).
+- en métropole, deux chiffres de département puis trois de commune (`75` ↔ `75`) ;
+- en Corse, `2A`/`2B` désignent la même lettre, et le code historique `20` reste
+  toléré en face d'un NIR `2A`/`2B` (recodage d'avant 1976) ;
+- dans les DOM, **trois chiffres de département puis deux de commune** : la forme
+  valide pour un département déclaré `971` est `1700197150000` (département
+  `971`, commune `50`, ordre `000`), pas `1700197500000`, qui se lit département
+  `975` ; comparer `971` au préfixe `97` serait faux ;
+- à l'étranger, `99` puis trois chiffres de pays, comparés au code `99`.
 
 Cette clé prouve que le numéro est *interne* ; elle ne prouve **pas** que le NIR
 est attribué à la personne déclarée.
@@ -354,7 +363,10 @@ indicateur réel invisible derrière un namespace, XML malformé ou ambigu envoy
 au lieu d'être refusé, **clé NIR acceptée sans recalcul**, **racine de flux non
 contrôlée et indicateur imbriqué ou multiple toléré**, **port `8443` absent pour
 un concentrateur**, **identifiants hors bornes Swagger acceptés**, **redirection
-suivie sur un dépôt**, **réponse gzip non décodée et non bornée**.
+suivie sur un dépôt**, **réponse gzip non décodée et non bornée**, **département
+DOM comparé au préfixe `97` au lieu du département à trois chiffres**,
+**`Accept-Encoding: identity` imposé par `urllib`**, **limites `NAT/5491` non
+sourcées dans la documentation**.
 
 ## Limites et points à confirmer
 
@@ -377,15 +389,19 @@ suivie sur un dépôt**, **réponse gzip non décodée et non bornée**.
    `NAT/5491` n'a pas pu être relu depuis l'atelier.
 6. **Multi-embauche désactivée.** Le Swagger décrit un dépôt unitaire ; le socle
    refuse plus d'un salarié par flux tant que la multi-embauche n'est pas validée.
-7. **Champs `NAT/5491` non représentables dans le XML fourni.** Aucune balise
-   publiée n'existe pour eux : le générateur n'en écrit aucune et ne les invente
-   pas. `NAT5491_FIELDS_WITHOUT_XML_ELEMENT` les liste :
-   raison sociale de l'employeur, NIR complet dans un seul élément, code de la
-   convention collective, numéro de contrat de travail, motif de recours d'un
-   CDD, statut particulier du salarié (apprenti, stagiaire…), numéro de titre de
-   séjour. **Conséquence : un dépôt réel exige un flux brut complet, contrôlé et
-   validé par un humain** — le mode `real` du socle ne suffit pas à lui seul à
-   couvrir ces champs.
+7. **Champs `NAT/5491` non représentables dans le XML fourni.** Seuls les champs
+   dont le caractère obligatoire est sourcé sont listés — aucune balise publiée
+   n'existe pour eux, le générateur n'en écrit aucune et ne les invente pas.
+   `NAT5491_FIELDS_WITHOUT_XML_ELEMENT` porte exactement :
+   - la **raison sociale de l'employeur**, obligatoire pour `NAT/5491` et absente
+     de l'exemple `FR_DUE_Upload` (contrat amendé, critère 5) ;
+   - le **code du type de contrat `NAT/5491`** (`1` = CDD, `2` = CDI, `3` = CTT) :
+     la validation l'exige, le XML ne porte que `FR_Contract.Nature.Code`, dont le
+     vocabulaire reste à confirmer (limite 4).
+
+   **Conséquence : un dépôt réel exige un flux brut complet, contrôlé et validé
+   par un humain** — le mode `real` du socle ne suffit pas à lui seul à couvrir
+   ces champs.
 8. **Aucun dépôt réel effectué.** Le socle n'a jamais été exécuté contre
    `urssaf.fr` : la validation de bout en bout en mode test reste à faire avec un
    compte abonné, et le mode réel reste subordonné au point 7.

@@ -11,8 +11,10 @@ Two layers:
   characters including the ``2A``/``2B`` cases, with the sex digit and the
   month/year of the NIR checked against the declared identity, the key recomputed
   with the INSEE rule (``97 - NIR modulo 97``, ``2A``/``2B`` read as ``19``/``18``)
-  and compared with the supplied one, and the NIR department compared with
-  ``birth_department_code`` whenever the two formats allow it; mandatory birth
+  and compared with the supplied one, and the NIR department compared exactly with
+  ``birth_department_code`` — the birthplace field is read along the INSEE
+  structure, so an overseas NIR carries its three-digit department (``971``) and
+  is never matched against the ``97`` prefix; mandatory birth
   department; contract types ``1=CDD``, ``2=CDI``, ``3=CTT``; hire date inside
   plus or minus one year of the declaration (a past date inside that window is
   accepted); and an occupational health service — referenced code or
@@ -41,6 +43,7 @@ from .constants import (
 	NIR_CORSICA_DIGITS,
 	NIR_KEY_MODULUS,
 	NIR_LENGTHS,
+	OVERSEAS_DEPARTMENT_PREFIXES,
 )
 from .errors import DpaeConfigError, ValidationIssue
 from .models import DpaeDues, EmployeeGroup
@@ -50,11 +53,9 @@ APE_RE = re.compile(r"^\d{4}[A-Z]$")
 URSSAF_CODE_RE = re.compile(r"^\d{3}$")
 POSTAL_CODE_RE = re.compile(r"^\d{5}$")
 
-#: A NIR base is 13 characters: sex (1), year (2), month (2), department (2 or
-#: ``2A``/``2B``), commune (3), order (3). With the 2-character key appended it
-#: is 15 characters (``NAT/5491``). The month is captured so it can be checked
-#: against ``birth_date`` below.
-NIR_BASE_RE = re.compile(r"^([12])(\d{2})(\d{2})(\d{2}|2[AB])\d{6}$")
+#: With the 2-character key appended a NIR is 15 characters (``NAT/5491``).
+#: The 13-character base itself is read by :func:`parse_nir_base`, because the
+#: width of its birthplace field is not fixed.
 NIR_KEY_RE = re.compile(r"^\d{2}$")
 
 #: A referenced occupational-health code is numeric; ``MT01``/``MT999`` are the
@@ -174,6 +175,48 @@ def shift_years(value: datetime.date, years: int) -> datetime.date:
 		return value.replace(year=value.year + years, day=28)
 
 
+def parse_nir_base(nir_base) -> tuple[str, str, str, str, str, str] | None:
+	"""Split a 13-character NIR base along the structure published by INSEE.
+
+	``https://xml.insee.fr/schema/nir.html`` fixes the layout as sex (1), year
+	(2), month (2), birthplace (5) and order (3), and describes the birthplace as
+	the INSEE geographical code: "les deux chiffres du département suivis des
+	trois chiffres du code commune" in metropolitan France, ``2A``/``2B`` for
+	Corsica, "les trois chiffres du département suivi des 2 chiffres de la
+	commune" for a birth overseas, and ``99`` followed by three country digits for
+	a birth abroad. The width of the department therefore depends on the case: an
+	overseas NIR carries ``971``, never ``97`` followed by a commune digit.
+
+	Returns ``(sex, year, month, department, commune, order)``, or ``None`` when
+	``nir_base`` is not a 13-character NIR base.
+	"""
+
+	text = str(nir_base).strip()
+	if len(text) != NIR_LENGTHS[0] or not text[:5].isdigit():
+		return None
+	sex, year, month = text[0], text[1:3], text[3:5]
+	if sex not in SEX_CODES:
+		return None
+
+	birthplace, order = text[5:10], text[10:]
+	if not order.isdigit():
+		return None
+
+	head = birthplace[:2]
+	if head in NIR_CORSICA_DIGITS:
+		department, commune = birthplace[:2], birthplace[2:]
+	elif head in OVERSEAS_DEPARTMENT_PREFIXES:
+		department, commune = birthplace[:3], birthplace[3:]
+	else:
+		department, commune = birthplace[:2], birthplace[2:]
+
+	if not commune.isdigit():
+		return None
+	if not department.isdigit() and department not in CORSICA_DEPARTMENTS:
+		return None
+	return sex, year, month, department, commune, order
+
+
 def compute_nir_key(nir_base) -> str:
 	"""Return the INSEE key of a 13-character NIR, as two digits.
 
@@ -207,13 +250,11 @@ def departments_agree(nir_department: str, declared_department: str) -> bool:
 	"""Whether a NIR department and a declared birth department designate the same
 	department.
 
-	The comparison is only drawn when both sides are usable:
-
-	* ``2A``/``2B`` match the same letters, and tolerate the historic ``20`` of a
-	  NIR recoded before 1976;
-	* a 3-digit overseas department (``971``) matches a NIR carrying its first two
-	  digits (``97``), because the third digit belongs to the commune code;
-	* anything else must be identical.
+	The two sides are compared exactly, on the department read by
+	:func:`parse_nir_base`: an overseas NIR carries the three-digit department
+	(``971``) and is never matched against its two-digit prefix. The only
+	tolerance is Corsica, where ``2A``/``2B`` match the same letters and the
+	historic ``20`` of a NIR recoded before 1976 stays acceptable.
 	"""
 
 	nir = str(nir_department).strip().upper()
@@ -221,13 +262,7 @@ def departments_agree(nir_department: str, declared_department: str) -> bool:
 
 	if nir in CORSICA_DEPARTMENTS:
 		return declared in (nir, CORSICA_LEGACY_DEPARTMENT)
-	if declared in CORSICA_DEPARTMENTS:
-		return False
-	if declared == nir:
-		return True
-	if len(declared) == 3 and declared.isdigit():
-		return declared[:2] == nir
-	return False
+	return declared == nir
 
 
 def split_nir(nir, nir_key=None) -> tuple[str, str | None]:
@@ -285,16 +320,11 @@ def _parse_date(value) -> datetime.date | None:
 		return None
 
 
-def _validate_nir_coherence(issues: list[ValidationIssue], prefix: str, employee, match) -> None:
+def _validate_nir_coherence(issues: list[ValidationIssue], prefix: str, employee, structure) -> None:
 	"""Check the sex digit, the birth month/year and the department of the NIR."""
 
 	field = f"{prefix}.employee.nir"
-	sex_digit, year, month, department = (
-		match.group(1),
-		match.group(2),
-		match.group(3),
-		match.group(4),
-	)
+	sex_digit, year, month, department = structure[:4]
 
 	sex_code = None if _blank(employee.sex_code) else str(employee.sex_code).strip()
 	if sex_code is not None and sex_code != sex_digit:
@@ -339,16 +369,16 @@ def _validate_nir(issues: list[ValidationIssue], prefix: str, employee) -> None:
 		_add(issues, field, "invalid NIR length (expected 13 characters, or 15 with the key appended)")
 		return
 
-	structural = NIR_BASE_RE.match(text[:13])
-	if not structural:
+	structure = parse_nir_base(text[:13])
+	if structure is None:
 		_add(
 			issues,
 			field,
-			"invalid NIR structure (sex 1/2, birth year and month, department including 2A/2B, "
-			"commune, order)",
+			"invalid NIR structure (sex 1/2, birth year and month, birthplace — "
+			"metropolitan, 2A/2B or a three-digit overseas department — and order)",
 		)
 	else:
-		_validate_nir_coherence(issues, prefix, employee, structural)
+		_validate_nir_coherence(issues, prefix, employee, structure)
 
 	key_field = f"{prefix}.employee.nir_key"
 	embedded_key = text[13:] if len(text) == NIR_LENGTHS[1] else None
@@ -378,7 +408,7 @@ def _check_nir_key(issues: list[ValidationIssue], field: str, nir_base: str, sup
 	``01..97``.
 	"""
 
-	if not NIR_BASE_RE.match(nir_base):
+	if parse_nir_base(nir_base) is None:
 		return
 	expected = compute_nir_key(nir_base)
 	if supplied != expected:

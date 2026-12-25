@@ -324,11 +324,44 @@ class TestNirRules(unittest.TestCase):
 		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
 		self.assertIn("birth department", message)
 
-	def test_an_overseas_department_matches_its_two_digit_nir_code(self):
-		# 971 in the form, 97 in the NIR: the third digit is part of the commune.
+	def test_an_overseas_department_is_the_three_digit_nir_department(self):
+		# INSEE reads the birthplace as three department digits then two commune
+		# digits overseas: 971 is the department and 50 the commune, so the valid
+		# form for a declared 971 is 1700197150000, whose INSEE key is 87.
+		self.assertEqual(dpae.compute_nir_key("1700197150000"), "87")
 		self.assertEqual(
-			support.issues_of(self._keyed("1700197500000", birth_department_code="971")), []
+			support.issues_of(self._keyed("1700197150000", birth_department_code="971")), []
 		)
+
+	def test_an_overseas_nir_is_not_matched_through_a_97_prefix(self):
+		# 1700197500000 reads as department 975 (commune 00), not as Guadeloupe.
+		issues = support.issues_of(self._keyed("1700197500000", birth_department_code="971"))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
+		self.assertIn("975", message)
+		self.assertIn("birth department", message)
+
+	def test_a_two_digit_overseas_department_is_refused(self):
+		# '97' alone is not a department: the comparison is exact.
+		issues = support.issues_of(self._keyed("1700197150000", birth_department_code="97"))
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+
+	def test_an_overseas_nir_refuses_a_metropolitan_department(self):
+		issues = support.issues_of(self._keyed("1700197150000", birth_department_code="75"))
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+
+	def test_a_birth_abroad_is_compared_on_the_99_code(self):
+		# INSEE: a birth abroad is 99 followed by the three digits of the country.
+		self.assertEqual(
+			support.issues_of(self._keyed("1700199123000", birth_department_code="99")), []
+		)
+
+	def test_the_nir_structure_is_read_along_the_insee_layout(self):
+		self.assertEqual(dpae.parse_nir_base("1700197150000")[3], "971")
+		self.assertEqual(dpae.parse_nir_base("1700175000000")[3], "75")
+		self.assertEqual(dpae.parse_nir_base("170012A001001")[3], "2A")
+		for value in ("170019715000", "17001971500000", "17001AB001001", "17001971500A0"):
+			with self.subTest(value=value):
+				self.assertIsNone(dpae.parse_nir_base(value))
 
 	def test_a_corse_nir_refuses_a_mainland_department(self):
 		issues = support.issues_of(self._keyed("170012A001001", birth_department_code="75"))
