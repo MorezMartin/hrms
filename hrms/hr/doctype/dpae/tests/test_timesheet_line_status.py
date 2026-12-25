@@ -21,10 +21,16 @@ was. ``AtomicityTest`` asserts it, and ``PersistenceGateRedControlTest`` proves 
 is new — the interrupted controller of ``8d93ad6`` is executed under the same
 double and really does declare the line of a refused insert.
 
-The last two classes are the red controls against the commits this package builds
-on: ``270c1c7`` (``RedControlTest``) had no line status at all, and ``8d93ad6``
-(``PersistenceGateRedControlTest``) projected from ``validate``. Both prove the
-behaviour is absent before, instead of asserting it is present now.
+The last three classes are the red controls against the commits this package
+builds on: ``270c1c7`` (``RedControlTest``) had no line status at all, ``8d93ad6``
+(``PersistenceGateRedControlTest``) projected from ``validate``, and ``00c6154``
+(``DeclaredIntegrityRedControlTest``) still let a ``Déclaré`` declaration move to
+another line or step back to ``Validé``. All three prove the behaviour is absent
+before, instead of asserting it is present now.
+
+A ``Déclaré`` declaration is frozen: ``DeclaredIntegrityTest`` covers the refused
+move, the refused status exit, the refused edit of a declared field and the
+accepted unchanged re-save, none of which writes a line status.
 """
 
 from __future__ import annotations
@@ -59,6 +65,8 @@ PATCH_PATH = os.path.join(
 BASE_COMMIT = "270c1c771c8d11ebc578a182bb4c48c295b43727"
 #: The interrupted commit this correction replaces: it projected from ``validate``.
 INTERRUPTED_COMMIT = "8d93ad679480af56cbad07002862bf152f796f3e"
+#: The commit before the declared-content guard: a ``Déclaré`` still moved there.
+PRE_INTEGRITY_COMMIT = "00c6154b986c8df6abe3dd03caad5afdcfd07f08"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -494,6 +502,155 @@ class AtomicityTest(LineStatusTestCase):
 		self.assertIn("on_update", methods)
 
 
+class DeclaredIntegrityTest(LineStatusTestCase):
+	"""A ``Déclaré`` declaration is frozen; only an unchanged re-save passes."""
+
+	def confirmed(self, detail=harness.DETAIL):
+		"""A genuinely confirmed declaration — the only path to ``Déclaré``."""
+
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.stored_line_status(detail), "Déclaré")
+		return doc
+
+	def move_target(self):
+		"""A second line of the same sheet, carrying the same order."""
+
+		self.add_line()
+		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
+		return SECOND_DETAIL
+
+	def test_an_unchanged_resave_is_accepted(self):
+		doc = self.confirmed()
+		doc.save()
+		doc.save()
+		self.assertEqual(
+			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Déclaré"
+		)
+		self.assertEqual(self.stored_line_status(), "Déclaré")
+
+	def test_an_unchanged_resave_moves_no_line(self):
+		self.add_line()
+		doc = self.confirmed()
+		before = dict(self.line())
+		doc.save()
+		self.assertEqual(self.line(), before)
+		self.assertIsNone(self.stored_line_status(SECOND_DETAIL))
+
+	def test_moving_a_declared_declaration_is_refused(self):
+		target = self.move_target()
+		doc = self.confirmed()
+		doc.timesheet_detail = target
+		with self.assertRaises(harness.ValidationError) as raised:
+			doc.save()
+
+		message = str(raised.exception)
+		self.assertIn("timesheet_detail", message)
+		self.assertIn("Déclaré", message)
+		# Neither the line it would leave nor the line it would reach moves.
+		self.assertEqual(self.stored_line_status(), "Déclaré")
+		self.assertIsNone(self.stored_line_status(target))
+		self.assertEqual(
+			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "timesheet_detail"),
+			harness.DETAIL,
+		)
+
+	def test_leaving_the_declared_status_is_refused(self):
+		doc = self.confirmed()
+		for status in ("Brouillon", "Validé", "Test"):
+			with self.subTest(status=status):
+				doc.status = status
+				with self.assertRaises(harness.ValidationError) as raised:
+					doc.save()
+				self.assertIn("status", str(raised.exception))
+				self.assertEqual(
+					self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Déclaré"
+				)
+				self.assertEqual(self.stored_line_status(), "Déclaré")
+				doc.status = "Déclaré"
+
+	def test_a_business_field_change_is_refused(self):
+		for fieldname, value in (
+			("contract_type", "1"),
+			("start_time", "08:30"),
+			("siret", "99999999999999"),
+			("employer_town", "LYON"),
+			("declared_on", "2026-12-26"),
+			("timesheet", harness.OTHER_TIMESHEET),
+		):
+			with self.subTest(field=fieldname):
+				harness.reset()
+				doc = self.confirmed()
+				before = self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, fieldname)
+				setattr(doc, fieldname, value)
+				with self.assertRaises(harness.ValidationError) as raised:
+					doc.save()
+				self.assertIn(fieldname, str(raised.exception))
+				self.assertEqual(
+					self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, fieldname), before
+				)
+				self.assertEqual(self.stored_line_status(), "Déclaré")
+
+	def test_the_refusal_never_quotes_the_nir(self):
+		doc = self.confirmed()
+		substituted = "2700175000001"
+		doc.nir = substituted
+		with self.assertRaises(harness.ValidationError) as raised:
+			doc.save()
+
+		message = str(raised.exception)
+		self.assertIn("nir", message)
+		self.assertNotIn(substituted, message)
+		self.assertNotIn(harness.FICTIVE_NIR, message)
+		self.assertNotIn(harness.FICTIVE_NIR_KEY, message)
+
+	def test_every_value_field_of_the_doctype_is_frozen(self):
+		"""No business field of ``dpae.json`` may escape the comparison."""
+
+		declared = {
+			field["fieldname"]
+			for field in self.store.meta["fields"]
+			if field["fieldtype"] not in ("Section Break", "Column Break")
+		}
+		self.assertEqual(declared - set(self.controller.DECLARED_FIELDS), set())
+		self.assertNotIn("name", self.controller.DECLARED_FIELDS)
+
+	def test_the_guard_runs_first_in_validate(self):
+		tree = ast.parse(source_of(CONTROLLER_PATH))
+		controller = next(
+			node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DPAE"
+		)
+		validate = next(
+			node
+			for node in controller.body
+			if isinstance(node, ast.FunctionDef) and node.name == "validate"
+		)
+		first = validate.body[0]
+		self.assertIsInstance(first, ast.Expr)
+		self.assertEqual(first.value.func.attr, "validate_declared_content")
+
+	def test_a_validated_declaration_can_still_move(self):
+		"""The guard freezes ``Déclaré`` only: HR keeps editing what is not."""
+
+		target = self.move_target()
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		doc.timesheet_detail = target
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Non déclaré")
+		self.assertEqual(self.stored_line_status(target), "Validé")
+
+	def test_a_draft_can_still_be_edited(self):
+		doc = self.complete()
+		doc.contract_type = "1"
+		doc.start_time = "08:30"
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Brouillon")
+
+
 class BackfillTest(LineStatusTestCase):
 	"""Existing lines are initialised from their declarations, twice safely."""
 
@@ -879,6 +1036,122 @@ class PersistenceGateRedControlTest(LineStatusTestCase):
 
 		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
 		self.assertEqual(self.stored_line_status(), "Validé")
+
+
+class DeclaredIntegrityRedControlTest(LineStatusTestCase):
+	"""The frozen ``Déclaré`` is new: at ``00c6154`` both transitions landed.
+
+	The architect probes found a confirmed declaration could be pointed at
+	another line — projecting ``Déclaré`` on a line the service never received —
+	and could be stepped back to ``Validé``. The controller of that commit is
+	executed here, from the commit itself and under the same double, so this is
+	the pre-correction behaviour and not a re-reading of the sources.
+	"""
+
+	def pre_integrity_source(self, path):
+		result = subprocess.run(
+			["git", "-C", REPO_ROOT, "show", f"{PRE_INTEGRITY_COMMIT}:{path}"],
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=60,
+		)
+		if result.returncode != 0:
+			raise unittest.SkipTest(
+				f"cannot read {path} at {PRE_INTEGRITY_COMMIT}: {result.stderr.strip()}"
+			)
+		return result.stdout
+
+	def load_pre_integrity_controller(self):
+		source = self.pre_integrity_source("hrms/hr/doctype/dpae/dpae.py")
+		module = types.ModuleType("dpae_pre_integrity_under_test")
+		module.__file__ = CONTROLLER_PATH
+		exec(compile(source, module.__file__, "exec"), module.__dict__)
+		return module
+
+	def use_controller(self, controller_class):
+		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
+		self.store.doctype_classes[harness.DPAE_DOCTYPE] = controller_class
+		self.addCleanup(
+			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
+		)
+
+	def confirmed(self):
+		"""The ``Déclaré`` state, built by the corrected controller."""
+
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.stored_line_status(), "Déclaré")
+		return doc
+
+	def move_target(self):
+		self.add_line()
+		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
+		return SECOND_DETAIL
+
+	def test_the_pre_integrity_source_has_no_guard(self):
+		self.assertNotIn(
+			"validate_declared_content", self.pre_integrity_source("hrms/hr/doctype/dpae/dpae.py")
+		)
+		self.assertIn("validate_declared_content", source_of(CONTROLLER_PATH))
+		self.assertNotIn("DECLARED_FIELDS", self.pre_integrity_source("hrms/hr/doctype/dpae/dpae.py"))
+
+	def test_the_pre_integrity_controller_moves_a_declared_declaration(self):
+		target = self.move_target()
+		doc = self.confirmed()
+
+		self.use_controller(self.load_pre_integrity_controller().DPAE)
+		moved = self.store.get_doc(harness.DPAE_DOCTYPE, doc.name)
+		moved.timesheet_detail = target
+		moved.save()
+
+		# The declaration left its line and declared the other one.
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Non déclaré")
+		self.assertEqual(self.stored_line_status(target), "Déclaré")
+
+	def test_the_pre_integrity_controller_leaves_the_declared_status(self):
+		doc = self.confirmed()
+
+		self.use_controller(self.load_pre_integrity_controller().DPAE)
+		downgraded = self.store.get_doc(harness.DPAE_DOCTYPE, doc.name)
+		downgraded.status = "Validé"
+		downgraded.save()
+
+		self.assertEqual(
+			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Validé"
+		)
+		self.assertEqual(self.stored_line_status(), "Validé")
+
+	def test_the_corrected_controller_refuses_that_move(self):
+		"""The very same move, through the controller under test."""
+
+		target = self.move_target()
+		doc = self.confirmed()
+		doc.timesheet_detail = target
+		with self.assertRaises(harness.ValidationError):
+			doc.save()
+
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Déclaré")
+		self.assertIsNone(self.stored_line_status(target))
+
+	def test_a_guard_that_skips_the_stored_row_is_caught(self):
+		"""Sensitivity: without the comparison, the move lands again."""
+
+		class BlindGuard(CONTROLLER.DPAE):
+			def validate_declared_content(self):
+				return None
+
+		target = self.move_target()
+		doc = self.confirmed()
+		self.use_controller(BlindGuard)
+
+		moved = self.store.get_doc(harness.DPAE_DOCTYPE, doc.name)
+		moved.timesheet_detail = target
+		moved.save()
+
+		self.assertEqual(self.stored_line_status(target), "Déclaré")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,10 @@ declaration statuses themselves, so a line value forced into a payload can never
 declare a timesheet. A line loses its status as soon as it loses its
 declaration: removing the document resets it, and moving the link to another
 line of the same sheet resets the line it leaves, using the previous link
-captured before the update.
+captured before the update. Once it is ``Déclaré`` the declaration is frozen:
+changing its line, its status or any field of the statement is refused before
+the save, so a ``Déclaré`` never reaches a line the service did not receive, and
+an unchanged re-save stays accepted.
 
 The subscriber account is not carried by this DocType: it lives on
 ``Etablissement``, one SIRET per establishment, the password in a ``Password``
@@ -116,6 +119,43 @@ TIMESHEET_DECLARED_STATUS = "Declared"
 #: Timesheet statuses the transition must never overwrite: the work is cancelled,
 #: already billed or closed. A cancelled document is also caught by ``docstatus``.
 TIMESHEET_LOCKED_STATUSES = ("Cancelled", "Billed", "Completed")
+
+#: The statement a ``Déclaré`` document froze: once the deposit is recorded, none
+#: of these values may move without a new server-side confirmation, because each
+#: of them describes what was declared to the service. Layout breaks are absent —
+#: they carry no value — and so is ``name``: the declaration is identified by it.
+DECLARED_FIELDS = (
+	"timesheet_detail",
+	"timesheet",
+	"employee",
+	"employee_name",
+	"sales_order",
+	"company",
+	"etablissement",
+	"status",
+	"declared_on",
+	"employer_postal_code",
+	"employer_phone_number",
+	"employer_street_designation",
+	"employer_town",
+	"siret",
+	"ape_code",
+	"urssaf_code",
+	"surname",
+	"christian_name",
+	"sex_code",
+	"nir",
+	"nir_key",
+	"birth_date",
+	"birth_town",
+	"birth_department_code",
+	"contract_type",
+	"nature_code",
+	"health_service_code",
+	"start_date",
+	"start_time",
+	"end_date",
+)
 
 #: ``Employee.gender`` -> DSN sex code (``1`` male, ``2`` female). The labels are
 #: the ones of the standard ``Gender`` records. Any other value leaves
@@ -267,6 +307,7 @@ def _is_declaration_confirmation(value) -> bool:
 
 class DPAE(Document):
 	def validate(self):
+		self.validate_declared_content()
 		self.validate_status()
 		self.validate_links()
 		self.validate_unique_timesheet_detail()
@@ -318,6 +359,51 @@ class DPAE(Document):
 		if not self.name:
 			return None
 		return frappe.db.get_value("DPAE", self.name, "status")
+
+	def stored_row(self, fields):
+		"""The stored values of this declaration, read before the update writes them.
+
+		One read of the row the service already received, taken while the database
+		still holds it — ``validate`` runs before the write, so the previous
+		document is the one compared. The values never leave this module: a
+		mismatch is reported by fieldname only, never by quoting a value.
+		"""
+
+		if not self.name:
+			return None
+		return frappe.db.get_value("DPAE", self.name, list(fields), as_dict=True)
+
+	def validate_declared_content(self):
+		"""A ``Déclaré`` declaration is frozen: it never moves without confirmation.
+
+		The recorded declaration describes one line and one statement. Pointing it
+		at another line would project ``Déclaré`` on a line the service never
+		received while leaving the original behind; leaving the status, or editing
+		any field of the statement, would make the document describe something
+		that was not declared. All of them are refused here — in ``validate``,
+		therefore before the save and before any line is written — so only
+		:func:`confirm_declaration` (``Validé`` to ``Déclaré``, with its
+		server-side proof) produces such a document.
+
+		An unchanged re-save stays accepted: that is what saving a loaded document
+		without touching it does, and it leaves the declaration and its line
+		exactly as they are. Only fieldnames are reported, never values: the row
+		carries the NIR, and a rejection message must not quote it.
+		"""
+
+		row = self.stored_row(DECLARED_FIELDS)
+		if not row or row.get("status") != STATUS_DECLARED:
+			return
+		for fieldname in DECLARED_FIELDS:
+			if _same_value(getattr(self, fieldname, None), row.get(fieldname)):
+				continue
+			_throw(
+				fieldname,
+				_(
+					"la déclaration {0} est Déclaré : ce champ ne peut plus être modifié "
+					"sans une nouvelle confirmation serveur"
+				).format(self.name),
+			)
 
 	def on_update(self):
 		"""Project this declaration on its line, once the save is really stored.

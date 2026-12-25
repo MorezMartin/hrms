@@ -316,13 +316,17 @@ class DeclarationConfirmationTest(DeclaredTransitionTestCase):
 	def test_the_proof_does_not_survive_its_own_save(self):
 		doc = self.validated()
 		CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
-		# Back to ``Validé`` and saved: asking for ``Déclaré`` again is refused,
-		# exactly as it is for any plain save.
-		doc.status = "Validé"
-		doc.insert()
-		doc.status = "Déclaré"
+		# The proof lived on ``flags`` for that one save: it is gone, so a later
+		# save cannot replay the confirmation. A ``Déclaré`` document is frozen
+		# anyway — stepping back to ``Validé`` to re-declare it is refused — and
+		# ``confirm_declaration`` itself only starts from ``Validé``.
+		self.assertEqual(dict(doc.flags), {})
 		with self.assertRaises(harness.ValidationError):
-			doc.validate()
+			CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		doc.status = "Validé"
+		with self.assertRaises(harness.ValidationError):
+			doc.save()
+		self.assertEqual(self.stored_status(doc.name), "Déclaré")
 
 	def test_a_forged_proof_is_refused(self):
 		doc = self.validated()
