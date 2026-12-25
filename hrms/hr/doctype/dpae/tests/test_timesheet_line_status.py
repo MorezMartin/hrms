@@ -280,6 +280,22 @@ class SyncTest(LineStatusTestCase):
 		self.store.doctype_classes[harness.DPAE_DOCTYPE].on_trash(doc)
 		self.assertEqual(self.stored_line_status(), "Non déclaré")
 
+	def test_a_moved_declaration_undeclares_the_line_it_leaves(self):
+		"""A line nobody declares any more must not keep claiming a status."""
+
+		self.add_line()
+		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Validé")
+
+		doc.timesheet_detail = SECOND_DETAIL
+		doc.save()
+
+		self.assertEqual(self.stored_line_status(), "Non déclaré")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Validé")
+
 	def test_the_sync_is_not_reachable_from_a_client(self):
 		for name in dir(self.line_status):
 			target = getattr(self.line_status, name)

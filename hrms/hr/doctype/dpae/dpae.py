@@ -44,7 +44,9 @@ partially covered timesheet must say which lines are declared. The projection is
 one-way — :meth:`DPAE.sync_line_status` writes the line, nothing on the line is
 read back into the declaration — and the parent aggregate keeps reading the
 declaration statuses themselves, so a line value forced into a payload can never
-declare a timesheet.
+declare a timesheet. A line loses its status as soon as it loses its
+declaration: removing the document resets it, and moving the link to another
+line of the same sheet resets the line it leaves.
 
 The subscriber account is not carried by this DocType: it lives on
 ``Etablissement``, one SIRET per establishment, the password in a ``Password``
@@ -325,7 +327,25 @@ class DPAE(Document):
 		:func:`sync_timesheet_declared_status` stays the only parent transition.
 		"""
 
+		self.release_previous_line()
 		sync_detail_status(self.timesheet_detail, self.status)
+
+	def release_previous_line(self) -> None:
+		"""Put the line this declaration leaves back to ``Non déclaré``.
+
+		``timesheet_detail`` stays editable, so HR may move a draft to another
+		line of the same sheet. The line it leaves is then covered by no
+		declaration at all, and a stored ``Validé`` there would claim one that
+		does not exist. One column is read from this document's own row — never a
+		secret — and nothing is written when the link did not move, which keeps a
+		plain re-save a no-op.
+		"""
+
+		if not self.name or not self.timesheet_detail:
+			return
+		previous = frappe.db.get_value("DPAE", self.name, "timesheet_detail")
+		if previous and previous != self.timesheet_detail:
+			reset_detail_status(previous)
 
 	def on_trash(self):
 		"""A deleted declaration leaves no status behind on its line."""
