@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import gzip
 import unittest
 
 import dpae_test_support as support
@@ -261,6 +262,227 @@ class TestRedFlowShape(unittest.TestCase):
 
 	def test_the_reference_date_stays_injectable(self):
 		self.assertEqual(dpae.validate_dues(_dues(), declared_on=datetime.date(2015, 7, 10)), [])
+
+
+class TestRedNirKey(unittest.TestCase):
+	"""The INSEE key is recomputed; the birth department is compared."""
+
+	def test_the_key_is_recomputed_from_the_nir(self):
+		# Red on 6036bf61: any two-digit key was accepted, 99 included.
+		compute = getattr(dpae, "compute_nir_key", None)
+		self.assertIsNotNone(compute, "compute_nir_key must exist")
+		self.assertEqual(compute(support.FICTIVE_NIR), "40")
+		self.assertEqual(compute("2700175000000"), "87")
+
+	def test_corse_keys_use_the_19_18_substitution(self):
+		# Red on 6036bf61: no key was computed at all, so no Corsican key either.
+		compute = getattr(dpae, "compute_nir_key", None)
+		self.assertIsNotNone(compute, "compute_nir_key must exist")
+		self.assertEqual(compute("170012A001001"), "66")
+		self.assertEqual(compute("270012B001001"), "43")
+
+	def test_an_arbitrary_key_is_refused(self):
+		# Red on 6036bf61: structure and coherence only, the key was trusted.
+		dues = _dues()
+		dues.employee_groups[0].employee.nir_key = "99"
+		fields = _fields(support.issues_of(dues))
+		self.assertIn(f"{GROUP}.employee.nir_key", fields)
+
+	def test_an_embedded_wrong_key_is_refused(self):
+		dues = _dues()
+		employee = dues.employee_groups[0].employee
+		employee.nir = support.FICTIVE_NIR + "99"
+		employee.nir_key = None
+		self.assertIn(f"{GROUP}.employee.nir", _fields(support.issues_of(dues)))
+
+	def test_a_department_inconsistent_with_the_nir_is_refused(self):
+		# Red on 6036bf61: the declared department was never compared with the NIR.
+		dues = _dues()
+		dues.employee_groups[0].employee.birth_department_code = "69"
+		issues = support.issues_of(dues)
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
+		self.assertIn("birth department", message)
+
+
+class TestRedFlowRoot(unittest.TestCase):
+	"""A flow is read through its root and its direct indicator only."""
+
+	MARKER = b"FR_DUE_Upload.Test.Indicator"
+
+	def test_a_flow_rooted_elsewhere_is_refused(self):
+		# Red on 6036bf61: the indicator was searched through the whole tree, so a
+		# document rooted on anything at all was read as a flow.
+		payload = b"<F><" + self.MARKER + b">1</" + self.MARKER + b"></F>"
+		with self.assertRaises(dpae.DpaeConfigError):
+			dpae.read_test_indicator(payload)
+
+	def test_a_nested_indicator_is_refused(self):
+		# Red on 6036bf61: only the count mattered, so a single nested indicator
+		# was read as the mode of the flow.
+		payload = (
+			b"<FR_DUE_Upload><FR_DuesGroup><" + self.MARKER + b">1</" + self.MARKER
+			+ b"></FR_DuesGroup></FR_DUE_Upload>"
+		)
+		with self.assertRaises(dpae.DpaeConfigError):
+			dpae.read_test_indicator(payload)
+
+	def test_a_nested_real_indicator_is_not_read_as_a_test_flow(self):
+		# Red on 6036bf61: this document was read as "test" (one nested element).
+		payload = (
+			b"<FR_DUE_Upload><FR_DuesGroup><" + self.MARKER + b">120</" + self.MARKER
+			+ b"></FR_DuesGroup></FR_DUE_Upload>"
+		)
+		with self.assertRaises(dpae.DpaeConfigError):
+			dpae.read_test_indicator(payload)
+
+	def test_a_flow_wrapped_in_another_root_is_refused(self):
+		payload = (
+			b"<Flux><FR_DUE_Upload><" + self.MARKER + b">1</" + self.MARKER
+			+ b"></FR_DUE_Upload></Flux>"
+		)
+		with self.assertRaises(dpae.DpaeConfigError):
+			dpae.read_test_indicator(payload)
+
+	def test_a_nested_real_flow_is_not_deposited(self):
+		# Red on 6036bf61: with the opt-in, this flow was read as real and sent.
+		server = support.LoopbackServer().__enter__()
+		self.addCleanup(server.__exit__, None, None, None)
+		server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
+		client = dpae.DpaeClient(support.fictional_config(server.base_url, allow_real_deposit=True))
+		client.authenticate()
+		payload = (
+			b"<FR_DUE_Upload><FR_DuesGroup><" + self.MARKER + b">120</" + self.MARKER
+			+ b"></FR_DuesGroup></FR_DUE_Upload>"
+		)
+		before = len(server.requests)
+		with self.assertRaises(dpae.DpaeConfigError):
+			client.deposit(payload)
+		self.assertEqual(len(server.requests), before)
+
+
+class TestRedConcentratorPort(unittest.TestCase):
+	"""service=98 states 8443 on the three return services, never on auth."""
+
+	def test_a_concentrator_gets_8443_by_default(self):
+		# Red on 6036bf61: the port was only applied when passed explicitly, so the
+		# default concentrator call reached the standard port.
+		config = support.fictional_config("https://depot.dpae-edi.urssaf.fr", service="98")
+		self.assertIn(":8443", config.deposit_endpoint())
+		self.assertIn(":8443", config.list_returns_flux_endpoint("FLUX-1"))
+		self.assertIn(":8443", config.download_return_endpoint("FLUX-1", "RET-1"))
+
+	def test_authentication_never_carries_the_port(self):
+		config = support.fictional_config("https://mon.urssaf.fr/authentifier_dpae", service="98")
+		self.assertNotIn(":8443", config.auth_endpoint())
+
+	def test_a_direct_declarant_is_not_forced_onto_8443(self):
+		config = support.fictional_config("https://depot.dpae-edi.urssaf.fr", service="25")
+		self.assertNotIn(":8443", config.deposit_endpoint())
+
+
+class TestRedCredentialBounds(unittest.TestCase):
+	"""Swagger bounds are enforced locally; the previous code had none."""
+
+	def _config(self, **values):
+		base = {
+			"siret": "99999999999999",
+			"nom": "FICTIF",
+			"prenom": "Camille",
+			"motdepasse": support.FAKE_PASSWORD,
+		}
+		base.update(values)
+		return dpae.DpaeConfig(**base)
+
+	def test_an_over_long_nom_is_refused(self):
+		# Red on 6036bf61: no upper bound existed.
+		with self.assertRaises(dpae.DpaeConfigError):
+			self._config(nom="N" * 65)
+		self.assertEqual(len(self._config(nom="N" * 64).nom), 64)
+
+	def test_an_over_long_prenom_is_refused(self):
+		with self.assertRaises(dpae.DpaeConfigError):
+			self._config(prenom="P" * 40)
+		self.assertEqual(len(self._config(prenom="P" * 39).prenom), 39)
+
+	def test_a_too_short_password_is_refused(self):
+		# Red on 6036bf61: a one-character password was accepted.
+		with self.assertRaises(dpae.DpaeConfigError):
+			self._config(motdepasse="court")
+		with self.assertRaises(dpae.DpaeConfigError):
+			self._config(motdepasse="m" * 31)
+
+
+class TestRedHttpGuards(unittest.TestCase):
+	"""No redirection followed, gzip answers decoded under a bound."""
+
+	DOCUMENT = b"<retours><retour code='AR'/></retours>"
+
+	def setUp(self):
+		self.server = support.LoopbackServer().__enter__()
+		self.addCleanup(self.server.__exit__, None, None, None)
+
+	def _client(self, **overrides):
+		self.server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
+		client = dpae.DpaeClient(support.fictional_config(self.server.base_url, **overrides))
+		client.authenticate()
+		return client
+
+	def test_a_301_on_deposit_is_not_followed(self):
+		# Red on 6036bf61: urllib followed a 301/303 on a POST and replayed the
+		# request as a GET on the Location target.
+		for code in (301, 303):
+			with self.subTest(code=code):
+				server = support.LoopbackServer().__enter__()
+				self.addCleanup(server.__exit__, None, None, None)
+				server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
+				client = dpae.DpaeClient(support.fictional_config(server.base_url))
+				client.authenticate()
+				server.queue(code, b"", {"Location": f"{server.base_url}/deposer-dsn/1.0/"})
+				before = len(server.requests)
+				with self.assertRaises(dpae.DpaeHttpError) as raised:
+					client.deposit(support.build_flow())
+				self.assertEqual(raised.exception.status, code)
+				self.assertEqual(len(server.requests), before + 1, "no second hop")
+
+	def test_a_redirect_on_a_get_is_not_followed(self):
+		# Red on 6036bf61: every 3xx on a GET was followed silently.
+		client = self._client()
+		self.server.queue(302, b"", {"Location": f"{self.server.base_url}/ailleurs"})
+		before = len(self.server.requests)
+		with self.assertRaises(dpae.DpaeHttpError) as raised:
+			client.list_returns_by_declarant("20260105123000")
+		self.assertEqual(raised.exception.status, 302)
+		self.assertEqual(len(self.server.requests), before + 1)
+
+	def test_a_307_on_deposit_is_not_followed(self):
+		# Guard, not a red control: urllib already refuses to redirect a 307 on a
+		# POST, and this keeps that property pinned.
+		client = self._client()
+		self.server.queue(307, b"", {"Location": f"{self.server.base_url}/deposer-dsn/1.0/"})
+		before = len(self.server.requests)
+		with self.assertRaises(dpae.DpaeHttpError) as raised:
+			client.deposit(support.build_flow())
+		self.assertEqual(raised.exception.status, 307)
+		self.assertEqual(len(self.server.requests), before + 1)
+
+	def test_a_gzip_answer_is_decoded(self):
+		# Red on 6036bf61: the raw gzip bytes were handed back as text.
+		client = self._client()
+		self.server.queue(200, gzip.compress(self.DOCUMENT, mtime=0), {"Content-Encoding": "gzip"})
+		response = client.list_returns_by_declarant("20260105123000")
+		self.assertIn("<retour", response.text)
+
+	def test_an_inflated_answer_is_bounded(self):
+		# Red on 6036bf61: no bound existed, so a bomb was inflated in memory.
+		response_error = getattr(dpae, "DpaeResponseError", dpae.DpaeError)
+		self.server.queue(200, b"<jeton>t</jeton>")
+		client = dpae.DpaeClient(support.fictional_config(self.server.base_url, max_response_bytes=4096))
+		client.authenticate()
+		bomb = gzip.compress(b"0" * (1024 * 1024), mtime=0)
+		self.server.queue(200, bomb, {"Content-Encoding": "gzip"})
+		with self.assertRaises(response_error):
+			client.list_returns_by_declarant("20260105123000")
 
 
 if __name__ == "__main__":

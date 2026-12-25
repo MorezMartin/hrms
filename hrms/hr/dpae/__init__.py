@@ -6,13 +6,16 @@ Scope of this first delivery:
 
 * build an ``FR_DUE_Upload`` XML flow from explicit values, test mode by default;
 * validate the mandatory fields locally, including the ``NAT/5491`` controls
-  (NIR of 13 or 15 characters with the sex/month/year coherence, birth
-  department, contract types ``1=CDD``/``2=CDI``/``3=CTT``, hire date inside plus
+  (NIR of 13 or 15 characters with the sex/month/year coherence, the INSEE key
+  recomputed and compared, the NIR department compared with ``birth_department_code``,
+  contract types ``1=CDD``/``2=CDI``/``3=CTT``, hire date inside plus
   or minus one year, occupational health service — referenced code or
   ``MT01``/``MT999`` — except for a CTT) and name every rejected field;
 * authenticate, deposit (gzip), consult the returns by declarant or by flow and
   download a return — the three return services are GET resources with path
-  parameters, ``yyyyMMddHHmmss`` dates and an empty body.
+  parameters, ``yyyyMMddHHmmss`` dates and an empty body;
+* keep the transport honest: identifiers bounded per the Swagger, no redirection
+  followed, gzip answers inflated under a configurable bound.
 
 Out of scope on purpose: the DocType, any Frappe database access, the flat TXT
 record layout (990 characters), multi-hire in a single flow, and any claim of XSD
@@ -37,11 +40,13 @@ from .constants import (
 	CONTRACT_TYPE_CTT,
 	CONTRACT_TYPE_LABELS,
 	CONTRACT_TYPES,
+	CORSICA_DEPARTMENTS,
 	DEFAULT_AUTH_ROOT_ELEMENT,
 	DEFAULT_AUTH_URL,
 	DEFAULT_CONSULT_URL,
 	DEFAULT_DEPOSIT_URL,
 	DEFAULT_DOWNLOAD_URL,
+	DEFAULT_MAX_RESPONSE_BYTES,
 	DEPOSIT_CONTENT_TYPE,
 	DEPOSIT_PATH,
 	DOWNLOAD_PATH,
@@ -55,10 +60,19 @@ from .constants import (
 	MAX_EMPLOYEES_PER_FLOW,
 	MODE_REAL,
 	MODE_TEST,
+	MOTDEPASSE_MAX_LENGTH,
+	MOTDEPASSE_MIN_LENGTH,
+	NAT5491_FIELDS_WITHOUT_XML_ELEMENT,
+	NIR_KEY_MODULUS,
 	NIR_LENGTHS,
+	NOM_MAX_LENGTH,
+	NOM_MIN_LENGTH,
+	PRENOM_MAX_LENGTH,
+	PRENOM_MIN_LENGTH,
 	REAL_INDICATOR,
 	SERVICE_CONCENTRATOR,
 	SERVICE_DIRECT,
+	SIRET_LENGTH,
 	TEST_INDICATOR,
 	XML_ENCODING,
 )
@@ -69,12 +83,20 @@ from .errors import (
 	DpaeHttpError,
 	DpaePayloadError,
 	DpaeRequestError,
+	DpaeResponseError,
 	DpaeTransportError,
 	DpaeValidationError,
 	ValidationIssue,
 )
 from .models import Contract, DpaeDues, Employee, EmployeeGroup, Employer
-from .validation import resolve_reference_date, shift_years, split_nir, validate_dues
+from .validation import (
+	compute_nir_key,
+	departments_agree,
+	resolve_reference_date,
+	shift_years,
+	split_nir,
+	validate_dues,
+)
 from .xml_builder import build_dpae_xml, indicator_for_mode, payload_is_real_mode, read_test_indicator
 
 __all__ = [
@@ -86,11 +108,13 @@ __all__ = [
 	"CONTRACT_TYPES",
 	"CONTRACT_TYPE_CTT",
 	"CONTRACT_TYPE_LABELS",
+	"CORSICA_DEPARTMENTS",
 	"DEFAULT_AUTH_ROOT_ELEMENT",
 	"DEFAULT_AUTH_URL",
 	"DEFAULT_CONSULT_URL",
 	"DEFAULT_DEPOSIT_URL",
 	"DEFAULT_DOWNLOAD_URL",
+	"DEFAULT_MAX_RESPONSE_BYTES",
 	"DEPOSIT_CONTENT_TYPE",
 	"DEPOSIT_PATH",
 	"DOWNLOAD_PATH",
@@ -104,10 +128,19 @@ __all__ = [
 	"MAX_EMPLOYEES_PER_FLOW",
 	"MODE_REAL",
 	"MODE_TEST",
+	"MOTDEPASSE_MAX_LENGTH",
+	"MOTDEPASSE_MIN_LENGTH",
+	"NAT5491_FIELDS_WITHOUT_XML_ELEMENT",
+	"NIR_KEY_MODULUS",
 	"NIR_LENGTHS",
+	"NOM_MAX_LENGTH",
+	"NOM_MIN_LENGTH",
+	"PRENOM_MAX_LENGTH",
+	"PRENOM_MIN_LENGTH",
 	"REAL_INDICATOR",
 	"SERVICE_CONCENTRATOR",
 	"SERVICE_DIRECT",
+	"SIRET_LENGTH",
 	"TEST_INDICATOR",
 	"XML_ENCODING",
 	"Contract",
@@ -121,6 +154,7 @@ __all__ = [
 	"DpaePayloadError",
 	"DpaeRequestError",
 	"DpaeResponse",
+	"DpaeResponseError",
 	"DpaeTransportError",
 	"DpaeValidationError",
 	"Employee",
@@ -129,6 +163,8 @@ __all__ = [
 	"ValidationIssue",
 	"build_dpae_xml",
 	"build_endpoint",
+	"compute_nir_key",
+	"departments_agree",
 	"encode_path_datetime",
 	"encode_path_id",
 	"indicator_for_mode",

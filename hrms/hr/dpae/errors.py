@@ -73,6 +73,16 @@ class DpaeTransportError(DpaeError):
 	"""Raised when the HTTP exchange itself fails (DNS, TLS, timeout, refused)."""
 
 
+class DpaeResponseError(DpaeError):
+	"""Raised when a response cannot be safely handed back as bytes.
+
+	Two cases, both detected before the caller sees anything: a body larger than
+	``DpaeConfig.max_response_bytes`` (compressed or once inflated) and a payload
+	announced as gzip that does not decode. A body is never inflated without a
+	bound, so a zip bomb is refused instead of being materialised in memory.
+	"""
+
+
 class DpaeHttpError(DpaeError):
 	"""Raised on a non-2xx answer, keeping the status and the raw body."""
 

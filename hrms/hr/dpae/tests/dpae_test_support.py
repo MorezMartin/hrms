@@ -21,7 +21,11 @@ The public example carries the placeholder NIR ``1000000000000`` (a birth month 
 ``00``, incoherent with its own 1970-01-01 birth date). Since the socle now
 enforces the ``NAT/5491`` coherence between the NIR and the declared identity, the
 fixture keeps the same person — male, born 1970-01-01 in Paris, department 75 —
-but uses a NIR built from it: ``1700175000000`` with the key ``99``.
+but uses a NIR built from it: ``1700175000000`` with the INSEE key ``40``
+(``97 - 1700175000000 mod 97``). The key is recomputed by
+:func:`nir_key_for`, which mirrors the INSEE rule locally so the fixtures also
+work when the suite is replayed against an older package that has no
+``compute_nir_key``.
 
 ``DPAE_PACKAGE_DIR`` replays the suite against another copy of the package; it is
 used only to prove that the red controls fail on the previous implementation.
@@ -97,6 +101,24 @@ def _construct(cls, **values):
 	return cls(**{name: value for name, value in values.items() if name in allowed})
 
 
+def nir_key_for(nir_base: str) -> str:
+	"""INSEE key of a 13-character NIR, computed locally.
+
+	``clé = 97 - (NIR modulo 97)``, with ``2A``/``2B`` read as ``19``/``18``. This
+	mirror exists so the fixtures carry a *correct* key whichever package the
+	suite is replayed against; one test compares it with
+	``compute_nir_key`` of the package under test.
+	"""
+
+	digits = nir_base.replace("2A", "19").replace("2B", "18")
+	return f"{97 - int(digits) % 97:02d}"
+
+
+#: Fictive NIR of the fixture: male, born 1970-01, department 75, commune 000.
+FICTIVE_NIR = "1700175000000"
+FICTIVE_NIR_KEY = nir_key_for(FICTIVE_NIR)
+
+
 # --- fictive fixtures --------------------------------------------------------
 
 #: Values of the public example, reused verbatim. ``contract_type`` is the
@@ -115,8 +137,8 @@ EMPLOYEE_VALUES = {
 	"surname": "TEST",
 	"christian_name": "Alain",
 	"sex_code": "1",
-	"nir": "1700175000000",
-	"nir_key": "99",
+	"nir": FICTIVE_NIR,
+	"nir_key": FICTIVE_NIR_KEY,
 	"birth_date": "1970-01-01",
 	"birth_town": "PARIS",
 	"birth_department_code": "75",

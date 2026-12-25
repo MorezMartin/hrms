@@ -3,9 +3,15 @@
 """Configuration of the DPAE client.
 
 Four service bases are configurable and default to the values of the guide
-NAT/5492 addressing table. The concentrator port (``8443``) is configurable but
-stays optional: a direct declarant must not be forced to use it, and it never
-applies to authentication.
+NAT/5492 addressing table. For a concentrator (``service=98``) the port ``8443``
+is applied **by default** to deposit, consultation and download — never to
+authentication — and an explicit ``concentrator_port`` replaces it (``443`` to go
+back to the standard port). A direct declarant gets no port unless one is set.
+
+The five authentication fields are checked against the Swagger ``DPAE v1.0.0``
+bounds at construction (``siret`` 14 digits, ``nom`` 1-64, ``prenom`` 1-39,
+``motdepasse`` 8-30), so an identifier the service would reject never reaches the
+network. ``max_response_bytes`` bounds both the compressed body and its inflation.
 
 The return services are GET resources with **path** parameters, so this module
 validates and percent-encodes every parameter before assembling a URL: a
@@ -32,20 +38,37 @@ from .constants import (
 	DEFAULT_CONSULT_URL,
 	DEFAULT_DEPOSIT_URL,
 	DEFAULT_DOWNLOAD_URL,
+	DEFAULT_MAX_RESPONSE_BYTES,
 	DEPOSIT_PATH,
 	DOWNLOAD_PATH,
 	ID_FLUX_MAX_LENGTH,
 	ID_RETOUR_MAX_LENGTH,
 	LIST_DECLARANT_PATH,
 	LIST_FLUX_PATH,
+	MOTDEPASSE_MAX_LENGTH,
+	MOTDEPASSE_MIN_LENGTH,
+	NOM_MAX_LENGTH,
+	NOM_MIN_LENGTH,
+	PRENOM_MAX_LENGTH,
+	PRENOM_MIN_LENGTH,
 	SERVICE_CODES,
+	SERVICE_CONCENTRATOR,
 	SERVICE_DIRECT,
+	SIRET_LENGTH,
 )
 from .errors import DpaeConfigError, DpaeRequestError
 
 SIRET_RE = re.compile(r"^\d{14}$")
 XML_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*$")
 DATETIME_RE = re.compile(r"^\d{14}$")
+
+#: Swagger bounds of the five authentication fields, enforced here so an
+#: unusable identifier is refused locally instead of by the service.
+CREDENTIAL_BOUNDS = {
+	"nom": (NOM_MIN_LENGTH, NOM_MAX_LENGTH),
+	"prenom": (PRENOM_MIN_LENGTH, PRENOM_MAX_LENGTH),
+	"motdepasse": (MOTDEPASSE_MIN_LENGTH, MOTDEPASSE_MAX_LENGTH),
+}
 
 #: ``.`` and ``..`` are refused because percent-encoding leaves them untouched and
 #: they would escape the resource path. Nothing else is filtered: the identifier
@@ -138,17 +161,26 @@ class DpaeConfig:
 
 	concentrator_port: int | None = None
 	timeout: float = 30.0
+	max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
 	allow_real_deposit: bool = False
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.siret, str) or not SIRET_RE.match(self.siret.strip()):
-			raise DpaeConfigError("siret must be exactly 14 digits")
+			raise DpaeConfigError(
+				f"siret must be exactly {SIRET_LENGTH} digits (Swagger bound)"
+			)
 		self.siret = self.siret.strip()
 
 		for name in ("nom", "prenom", "motdepasse"):
 			value = getattr(self, name)
 			if not isinstance(value, str) or not value.strip():
 				raise DpaeConfigError(f"{name} must be a non-empty string")
+			lower, upper = CREDENTIAL_BOUNDS[name]
+			if not lower <= len(value) <= upper:
+				raise DpaeConfigError(
+					f"{name} must be between {lower} and {upper} characters (Swagger bound), "
+					f"got {len(value)}"
+				)
 
 		self.service = str(self.service).strip()
 		if self.service not in SERVICE_CODES:
@@ -175,6 +207,16 @@ class DpaeConfig:
 		if not isinstance(self.timeout, (int, float)) or isinstance(self.timeout, bool) or self.timeout <= 0:
 			raise DpaeConfigError("timeout must be a positive number of seconds")
 
+		if (
+			not isinstance(self.max_response_bytes, int)
+			or isinstance(self.max_response_bytes, bool)
+			or self.max_response_bytes <= 0
+		):
+			raise DpaeConfigError(
+				"max_response_bytes must be a positive integer "
+				f"(default {DEFAULT_MAX_RESPONSE_BYTES}, used as the gzip inflation bound)"
+			)
+
 		if not str(self.deposit_path).startswith("/"):
 			raise DpaeConfigError("deposit_path must start with '/'")
 
@@ -185,13 +227,29 @@ class DpaeConfig:
 					f"{name} must start with '/' and must not end with '/' (a path parameter is appended)"
 				)
 
+	def effective_concentrator_port(self) -> int | None:
+		"""Port applied to deposit, consultation and download.
+
+		``service=98`` (concentrator) uses ``8443`` by default, as the guide
+		NAT/5492 states; an explicit ``concentrator_port`` replaces that default —
+		including with ``443`` when the account listens on the standard port. A
+		direct declarant (``service=25``) gets no port at all unless one is set
+		explicitly. Authentication never uses this port.
+		"""
+
+		if self.concentrator_port is not None:
+			return self.concentrator_port
+		if self.service == SERVICE_CONCENTRATOR:
+			return CONCENTRATOR_PORT
+		return None
+
 	def auth_endpoint(self) -> str:
 		"""Authentication URL. The concentrator port never applies here."""
 
 		return build_endpoint(self.auth_url, "")
 
 	def deposit_endpoint(self) -> str:
-		return build_endpoint(self.deposit_url, self.deposit_path, self.concentrator_port)
+		return build_endpoint(self.deposit_url, self.deposit_path, self.effective_concentrator_port())
 
 	def list_returns_declarant_endpoint(self, date_debut, date_fin=None) -> str:
 		"""``GET {consult}/lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``.
@@ -199,7 +257,9 @@ class DpaeConfig:
 		Both bounds use the Swagger ``yyyyMMddHHmmss`` format.
 		"""
 
-		url = build_endpoint(self.consult_url, self.list_declarant_path, self.concentrator_port)
+		url = build_endpoint(
+			self.consult_url, self.list_declarant_path, self.effective_concentrator_port()
+		)
 		url = f"{url}/{encode_path_datetime(date_debut, 'date_debut')}"
 		if date_fin is not None:
 			url = f"{url}/{encode_path_datetime(date_fin, 'date_fin')}"
@@ -208,13 +268,15 @@ class DpaeConfig:
 	def list_returns_flux_endpoint(self, id_flux) -> str:
 		"""``GET {consult}/lister-retours-flux/1.0/{idFlux}``."""
 
-		url = build_endpoint(self.consult_url, self.list_flux_path, self.concentrator_port)
+		url = build_endpoint(self.consult_url, self.list_flux_path, self.effective_concentrator_port())
 		return f"{url}/{encode_path_id(id_flux, 'id_flux', ID_FLUX_MAX_LENGTH)}"
 
 	def download_return_endpoint(self, id_flux, id_retour) -> str:
 		"""``GET {download}/telecharger-retour/1.0/{idFlux}/{idRetour}``."""
 
-		url = build_endpoint(self.download_url, self.download_path, self.concentrator_port)
+		url = build_endpoint(
+			self.download_url, self.download_path, self.effective_concentrator_port()
+		)
 		flux = encode_path_id(id_flux, "id_flux", ID_FLUX_MAX_LENGTH)
 		retour = encode_path_id(id_retour, "id_retour", ID_RETOUR_MAX_LENGTH)
 		return f"{url}/{flux}/{retour}"

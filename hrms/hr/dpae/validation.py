@@ -9,7 +9,10 @@ Two layers:
   contract, start date and time, occupational health service;
 * the ``NAT/5491`` controls relayed by the amended contract — NIR of 13 or 15
   characters including the ``2A``/``2B`` cases, with the sex digit and the
-  month/year of the NIR checked against the declared identity; mandatory birth
+  month/year of the NIR checked against the declared identity, the key recomputed
+  with the INSEE rule (``97 - NIR modulo 97``, ``2A``/``2B`` read as ``19``/``18``)
+  and compared with the supplied one, and the NIR department compared with
+  ``birth_department_code`` whenever the two formats allow it; mandatory birth
   department; contract types ``1=CDD``, ``2=CDI``, ``3=CTT``; hire date inside
   plus or minus one year of the declaration (a past date inside that window is
   accepted); and an occupational health service — referenced code or
@@ -30,9 +33,13 @@ from .constants import (
 	CONTRACT_TYPE_CTT,
 	CONTRACT_TYPE_LABELS,
 	CONTRACT_TYPES,
+	CORSICA_DEPARTMENTS,
+	CORSICA_LEGACY_DEPARTMENT,
 	HEALTH_SERVICE_SPECIAL_CODES,
 	HIRE_WINDOW_YEARS,
 	MAX_EMPLOYEES_PER_FLOW,
+	NIR_CORSICA_DIGITS,
+	NIR_KEY_MODULUS,
 	NIR_LENGTHS,
 )
 from .errors import DpaeConfigError, ValidationIssue
@@ -97,11 +104,19 @@ def _check_required(issues: list[ValidationIssue], field: str, value, label: str
 
 def _check_pattern(
 	issues: list[ValidationIssue], field: str, value, pattern: re.Pattern, expected: str
-) -> None:
+) -> bool:
+	"""Add an issue when ``value`` is present and does not match ``pattern``.
+
+	Returns ``True`` when the value is blank or accepted, ``False`` when it was
+	rejected, so a caller can stop before a check that assumes the shape.
+	"""
+
 	if _blank(value):
-		return
+		return True
 	if not pattern.match(str(value)):
 		_add(issues, field, f"invalid {field.rsplit('.', 1)[-1]} (expected {expected})")
+		return False
+	return True
 
 
 def _check_date(issues: list[ValidationIssue], field: str, value, required: bool) -> datetime.date | None:
@@ -157,6 +172,62 @@ def shift_years(value: datetime.date, years: int) -> datetime.date:
 		return value.replace(year=value.year + years)
 	except ValueError:
 		return value.replace(year=value.year + years, day=28)
+
+
+def compute_nir_key(nir_base) -> str:
+	"""Return the INSEE key of a 13-character NIR, as two digits.
+
+	The published rule (``https://xml.insee.fr/schema/nir.html``) is
+	``clé = 97 - (NIR modulo 97)``. For Corsica, ``2A`` and ``2B`` are replaced by
+	``19`` and ``18`` before the modulo, which keeps the numeric ordering of the
+	departments and changes nothing else.
+
+	The key is recomputed, never trusted: it is what turns a structurally valid
+	NIR into a checked one. It proves nothing about the *attribution* of the NIR to
+	the person — only that the number is internally consistent.
+
+	The result is always in ``01..97``; ``00`` and ``98``/``99`` cannot be produced
+	by the rule and are therefore always a wrong value.
+	"""
+
+	text = str(nir_base).strip()
+	if len(text) != NIR_LENGTHS[0]:
+		raise DpaeConfigError(
+			f"a NIR base is {NIR_LENGTHS[0]} characters long, got {len(text)} in {text!r}"
+		)
+	for letters, digits in NIR_CORSICA_DIGITS.items():
+		text = text.replace(letters, digits)
+	if not text.isdigit():
+		raise DpaeConfigError(f"NIR base must be numeric once 2A/2B are replaced: {text!r}")
+	remainder = int(text) % NIR_KEY_MODULUS
+	return f"{NIR_KEY_MODULUS - remainder:02d}"
+
+
+def departments_agree(nir_department: str, declared_department: str) -> bool:
+	"""Whether a NIR department and a declared birth department designate the same
+	department.
+
+	The comparison is only drawn when both sides are usable:
+
+	* ``2A``/``2B`` match the same letters, and tolerate the historic ``20`` of a
+	  NIR recoded before 1976;
+	* a 3-digit overseas department (``971``) matches a NIR carrying its first two
+	  digits (``97``), because the third digit belongs to the commune code;
+	* anything else must be identical.
+	"""
+
+	nir = str(nir_department).strip().upper()
+	declared = str(declared_department).strip().upper()
+
+	if nir in CORSICA_DEPARTMENTS:
+		return declared in (nir, CORSICA_LEGACY_DEPARTMENT)
+	if declared in CORSICA_DEPARTMENTS:
+		return False
+	if declared == nir:
+		return True
+	if len(declared) == 3 and declared.isdigit():
+		return declared[:2] == nir
+	return False
 
 
 def split_nir(nir, nir_key=None) -> tuple[str, str | None]:
@@ -215,10 +286,15 @@ def _parse_date(value) -> datetime.date | None:
 
 
 def _validate_nir_coherence(issues: list[ValidationIssue], prefix: str, employee, match) -> None:
-	"""Check the sex digit and the birth month/year carried by the NIR."""
+	"""Check the sex digit, the birth month/year and the department of the NIR."""
 
 	field = f"{prefix}.employee.nir"
-	sex_digit, year, month = match.group(1), match.group(2), match.group(3)
+	sex_digit, year, month, department = (
+		match.group(1),
+		match.group(2),
+		match.group(3),
+		match.group(4),
+	)
 
 	sex_code = None if _blank(employee.sex_code) else str(employee.sex_code).strip()
 	if sex_code is not None and sex_code != sex_digit:
@@ -226,6 +302,17 @@ def _validate_nir_coherence(issues: list[ValidationIssue], prefix: str, employee
 			issues,
 			field,
 			f"NIR sex digit {sex_digit} does not match the declared sex code {sex_code!r}",
+		)
+
+	declared_department = (
+		None if _blank(employee.birth_department_code) else str(employee.birth_department_code).strip()
+	)
+	if declared_department is not None and not departments_agree(department, declared_department):
+		_add(
+			issues,
+			field,
+			f"NIR birth department {department} does not match the declared birth department "
+			f"{declared_department!r}",
 		)
 
 	month_number = int(month)
@@ -263,18 +350,44 @@ def _validate_nir(issues: list[ValidationIssue], prefix: str, employee) -> None:
 	else:
 		_validate_nir_coherence(issues, prefix, employee, structural)
 
-	embedded_key = text[13:] if len(text) == NIR_LENGTHS[1] else None
-	if embedded_key is not None and not NIR_KEY_RE.match(embedded_key):
-		_add(issues, field, "invalid NIR key embedded in the 15-character NIR (expected 2 digits)")
-
 	key_field = f"{prefix}.employee.nir_key"
+	embedded_key = text[13:] if len(text) == NIR_LENGTHS[1] else None
+
 	if embedded_key is not None:
+		if not NIR_KEY_RE.match(embedded_key):
+			_add(issues, field, "invalid NIR key embedded in the 15-character NIR (expected 2 digits)")
+			return
 		if not _blank(employee.nir_key) and str(employee.nir_key).strip() != embedded_key:
 			_add(issues, key_field, "NIR key does not match the key embedded in the 15-character NIR")
+			return
+		_check_nir_key(issues, field, text[:13], embedded_key)
 		return
 
-	if _check_required(issues, key_field, employee.nir_key, "NIR key"):
-		_check_pattern(issues, key_field, employee.nir_key, NIR_KEY_RE, "2 digits")
+	if not _check_required(issues, key_field, employee.nir_key, "NIR key"):
+		return
+	if not _check_pattern(issues, key_field, employee.nir_key, NIR_KEY_RE, "2 digits"):
+		return
+	_check_nir_key(issues, key_field, text, str(employee.nir_key).strip())
+
+
+def _check_nir_key(issues: list[ValidationIssue], field: str, nir_base: str, supplied: str) -> None:
+	"""Compare the supplied key with the one the INSEE rule produces.
+
+	The key is never accepted on trust: an arbitrary ``00``, ``01`` or ``99`` is
+	refused as soon as it differs from the recomputed value, which is always in
+	``01..97``.
+	"""
+
+	if not NIR_BASE_RE.match(nir_base):
+		return
+	expected = compute_nir_key(nir_base)
+	if supplied != expected:
+		_add(
+			issues,
+			field,
+			f"NIR key {supplied!r} does not match the INSEE key {expected!r} computed from the "
+			"NIR (97 - NIR modulo 97, with 2A/2B read as 19/18)",
+		)
 
 
 def _validate_employee(issues: list[ValidationIssue], prefix: str, employee) -> None:

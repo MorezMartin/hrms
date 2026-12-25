@@ -94,13 +94,28 @@ def indicator_for_mode(mode: str) -> str:
 	return MODE_INDICATORS[mode]
 
 
+def _local_name(tag) -> str:
+	return str(tag).rsplit("}", 1)[-1]
+
+
 def read_test_indicator(payload: bytes | str) -> str:
 	"""Return the test indicator carried by ``payload``, or refuse the document.
 
 	The document is parsed rather than pattern-matched, so a namespace prefix, an
-	attribute or stray whitespace cannot hide the real indicator. The read fails
-	closed: a malformed document, an absent indicator, several indicators or an
-	unknown value are all refused instead of being read as "test".
+	attribute or stray whitespace cannot hide the real indicator. Four structural
+	conditions are enforced, all before any network call:
+
+	* the root element is ``FR_DUE_Upload`` — a flow rooted anywhere else is not a
+	  DPAE flow, so its indicator proves nothing;
+	* the indicator is a **direct child** of that root — a nested
+	  ``FR_DUE_Upload.Test.Indicator`` is refused, since the service reads the one
+	  element of the flow and a nested copy could mask the value actually used;
+	* exactly one such child exists;
+	* its value is ``1`` or ``120``.
+
+	The read fails closed: a malformed document, an absent, nested or repeated
+	indicator and an unknown value are all refused instead of being read as
+	"test".
 	"""
 
 	if isinstance(payload, str):
@@ -120,21 +135,33 @@ def read_test_indicator(payload: bytes | str) -> str:
 	except ET.ParseError as exc:
 		raise DpaePayloadError(f"flow payload is not parsable XML: {exc}") from None
 
-	found = [
-		"".join((element.text or "").split())
-		for element in root.iter()
-		if element.tag.rsplit("}", 1)[-1] == TEST_INDICATOR_TAG
-	]
+	root_name = _local_name(root.tag)
+	if root_name != ROOT_ELEMENT:
+		raise DpaePayloadError(
+			f"flow payload is rooted on {root_name!r}, not {ROOT_ELEMENT!r}: "
+			"its test indicator cannot be read, refusing"
+		)
 
-	if not found:
+	parents = {child: parent for parent in root.iter() for child in parent}
+	carriers = [element for element in root.iter() if _local_name(element.tag) == TEST_INDICATOR_TAG]
+
+	nested = [element for element in carriers if parents.get(element) is not root]
+	if nested:
 		raise DpaePayloadError(
-			f"flow payload carries no {TEST_INDICATOR_TAG}: its mode cannot be proven, refusing"
+			f"flow payload carries a nested {TEST_INDICATOR_TAG}: only a direct child of "
+			f"{ROOT_ELEMENT!r} is readable, refusing an ambiguous flow"
 		)
-	if len(found) > 1:
+	if not carriers:
 		raise DpaePayloadError(
-			f"flow payload carries {len(found)} {TEST_INDICATOR_TAG} elements: ambiguous, refusing"
+			f"flow payload carries no direct {TEST_INDICATOR_TAG}: its mode cannot be proven, "
+			"refusing"
 		)
-	indicator = found[0]
+	if len(carriers) > 1:
+		raise DpaePayloadError(
+			f"flow payload carries {len(carriers)} {TEST_INDICATOR_TAG} elements: ambiguous, refusing"
+		)
+
+	indicator = "".join((carriers[0].text or "").split())
 	if indicator not in (TEST_INDICATOR, REAL_INDICATOR):
 		raise DpaePayloadError(
 			f"unknown {TEST_INDICATOR_TAG} {indicator!r}: expected {TEST_INDICATOR!r} or {REAL_INDICATOR!r}"

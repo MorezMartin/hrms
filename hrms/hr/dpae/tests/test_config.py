@@ -144,6 +144,89 @@ class TestConcentratorPort(unittest.TestCase):
 		self.assertNotIn(":8443", _config().deposit_endpoint())
 
 
+class TestConcentratorPortDefault(unittest.TestCase):
+	"""Guide NAT/5492: a concentrator states 8443 on the three return services."""
+
+	def test_8443_is_applied_by_default_to_a_concentrator(self):
+		config = _config(service="98")
+		self.assertIsNone(config.concentrator_port)
+		self.assertEqual(config.effective_concentrator_port(), 8443)
+		self.assertTrue(config.deposit_endpoint().startswith("https://depot.dpae-edi.urssaf.fr:8443/"))
+		self.assertIn(
+			"https://consultation.dpae-edi.urssaf.fr:8443/lister-retours-declarant/1.0/20260105123000",
+			config.list_returns_declarant_endpoint("20260105123000"),
+		)
+		self.assertIn(
+			"https://consultation.dpae-edi.urssaf.fr:8443/lister-retours-flux/1.0/FLUX-1",
+			config.list_returns_flux_endpoint("FLUX-1"),
+		)
+		self.assertEqual(
+			config.download_return_endpoint("FLUX-1", "RET-1"),
+			"https://telechargement.dpae-edi.urssaf.fr:8443/telecharger-retour/1.0/FLUX-1/RET-1",
+		)
+
+	def test_the_default_never_applies_to_authentication(self):
+		config = _config(service="98")
+		self.assertEqual(config.auth_endpoint(), "https://mon.urssaf.fr/authentifier_dpae")
+		self.assertNotIn(":8443", config.auth_endpoint())
+
+	def test_the_default_port_stays_configurable(self):
+		config = _config(service="98", concentrator_port=443)
+		self.assertEqual(config.effective_concentrator_port(), 443)
+		self.assertTrue(config.deposit_endpoint().startswith("https://depot.dpae-edi.urssaf.fr:443/"))
+		self.assertNotIn(":8443", config.deposit_endpoint())
+
+	def test_a_direct_declarant_has_no_implicit_port(self):
+		config = _config(service="25")
+		self.assertIsNone(config.effective_concentrator_port())
+		self.assertNotIn(":8443", config.deposit_endpoint())
+
+	def test_an_explicit_port_still_applies_to_a_direct_declarant(self):
+		# The account may state a port; nothing is assumed either way.
+		config = _config(service="25", concentrator_port=8443)
+		self.assertIn(":8443", config.deposit_endpoint())
+
+
+class TestCredentialBounds(unittest.TestCase):
+	"""Swagger DPAE v1.0.0 bounds, refused locally instead of by the service."""
+
+	def test_the_documented_bounds_are_exported(self):
+		self.assertEqual(dpae.SIRET_LENGTH, 14)
+		self.assertEqual((dpae.NOM_MIN_LENGTH, dpae.NOM_MAX_LENGTH), (1, 64))
+		self.assertEqual((dpae.PRENOM_MIN_LENGTH, dpae.PRENOM_MAX_LENGTH), (1, 39))
+		self.assertEqual((dpae.MOTDEPASSE_MIN_LENGTH, dpae.MOTDEPASSE_MAX_LENGTH), (8, 30))
+
+	def test_each_bound_is_enforced_at_both_ends(self):
+		cases = {
+			"nom": (dpae.NOM_MAX_LENGTH, "N"),
+			"prenom": (dpae.PRENOM_MAX_LENGTH, "P"),
+			"motdepasse": (dpae.MOTDEPASSE_MAX_LENGTH, "m"),
+		}
+		for name, (limit, filler) in cases.items():
+			with self.subTest(field=name, case="at the bound"):
+				self.assertEqual(len(getattr(_config(**{name: filler * limit}), name)), limit)
+			with self.subTest(field=name, case="one over"):
+				with self.assertRaises(dpae.DpaeConfigError):
+					_config(**{name: filler * (limit + 1)})
+
+	def test_a_short_password_is_refused(self):
+		for value in ("f", "fictif", "fictifs"):
+			with self.subTest(value=value), self.assertRaises(dpae.DpaeConfigError):
+				_config(motdepasse=value)
+		self.assertEqual(_config(motdepasse="fictif01").motdepasse, "fictif01")
+
+	def test_siret_length_is_the_swagger_one(self):
+		for value in ("9" * 13, "9" * 15):
+			with self.subTest(length=len(value)), self.assertRaises(dpae.DpaeConfigError):
+				_config(siret=value)
+
+	def test_the_response_bound_is_validated(self):
+		self.assertEqual(_config().max_response_bytes, dpae.DEFAULT_MAX_RESPONSE_BYTES)
+		for value in (0, -1, "1024", True, None):
+			with self.subTest(value=value), self.assertRaises(dpae.DpaeConfigError):
+				_config(max_response_bytes=value)
+
+
 class TestConfigValidation(unittest.TestCase):
 	def test_siret_must_be_fourteen_digits(self):
 		for value in ("", "1234", "9999999999999A", "999999999999999"):

@@ -216,6 +216,9 @@ class TestInvalidFormats(unittest.TestCase):
 	def test_accepted_variants(self):
 		def variants(dues):
 			dues.employee_groups[0].contract.start_time = "12:30"
+			# Corsica: the NIR carries 2A and so does the declared department.
+			dues.employee_groups[0].employee.nir = "170012A001001"
+			dues.employee_groups[0].employee.nir_key = support.nir_key_for("170012A001001")
 			dues.employee_groups[0].employee.birth_department_code = "2A"
 
 		dues = _dues()
@@ -235,27 +238,116 @@ class TestNirRules(unittest.TestCase):
 			setattr(employee, name, value)
 		return dues
 
+	def _keyed(self, nir_base, **values):
+		"""The declaration with a NIR whose key is the one INSEE computes."""
+
+		return self._employee(nir_base, support.nir_key_for(nir_base), **values)
+
 	def test_thirteen_character_nir_with_separate_key(self):
-		self.assertEqual(support.issues_of(self._employee("1700175000000", "99")), [])
+		self.assertEqual(support.issues_of(self._keyed(support.FICTIVE_NIR)), [])
 
 	def test_fifteen_character_nir_carries_its_key(self):
-		self.assertEqual(support.issues_of(self._employee("170017500000099")), [])
+		self.assertEqual(
+			support.issues_of(self._employee(support.FICTIVE_NIR + support.FICTIVE_NIR_KEY)), []
+		)
 
 	def test_fifteen_character_nir_tolerates_a_redundant_matching_key(self):
-		self.assertEqual(support.issues_of(self._employee("170017500000099", "99")), [])
+		self.assertEqual(
+			support.issues_of(
+				self._employee(support.FICTIVE_NIR + support.FICTIVE_NIR_KEY, support.FICTIVE_NIR_KEY)
+			),
+			[],
+		)
+
+	def test_the_key_is_recomputed_with_the_insee_rule(self):
+		# cle = 97 - (NIR modulo 97), computed by hand for these bases.
+		self.assertEqual(dpae.NIR_KEY_MODULUS, 97)
+		self.assertEqual(dpae.compute_nir_key("1700175000000"), "40")
+		self.assertEqual(dpae.compute_nir_key("2700175000000"), "87")
+		self.assertEqual(
+			dpae.compute_nir_key("1700175000000"), support.nir_key_for("1700175000000")
+		)
+
+	def test_corse_keys_follow_the_19_18_substitution(self):
+		# 2A/2B are read as 19/18 before the modulo, never stripped.
+		self.assertEqual(dpae.compute_nir_key("170012A001001"), "66")
+		self.assertEqual(dpae.compute_nir_key("270012B001001"), "43")
+		for base in ("170012A001001", "270012B001001"):
+			substituted = base.replace("2A", "19").replace("2B", "18")
+			with self.subTest(base=base):
+				self.assertEqual(dpae.compute_nir_key(base), f"{97 - int(substituted) % 97:02d}")
 
 	def test_corse_departments_are_accepted(self):
-		cases = (("170012A001001", "1"), ("270012B001001", "2"))
-		for nir, sex_code in cases:
+		cases = (("170012A001001", "1", "2A"), ("270012B001001", "2", "2B"))
+		for nir, sex_code, department in cases:
 			with self.subTest(nir=nir):
-				self.assertEqual(support.issues_of(self._employee(nir, "99", sex_code=sex_code)), [])
+				self.assertEqual(
+					support.issues_of(
+						self._keyed(nir, sex_code=sex_code, birth_department_code=department)
+					),
+					[],
+				)
+
+	def test_an_arbitrary_key_is_never_accepted(self):
+		# 00, 01, 98 and 99 are values, not keys: only the recomputed one passes.
+		for key in ("00", "01", "98", "99"):
+			with self.subTest(key=key):
+				fields = _fields(support.issues_of(self._employee(support.FICTIVE_NIR, key)))
+				self.assertIn(f"{GROUP}.employee.nir_key", fields)
+
+	def test_a_wrong_embedded_key_is_refused(self):
+		issues = support.issues_of(self._employee(support.FICTIVE_NIR + "99"))
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
+		self.assertIn("INSEE key", message)
+
+	def test_the_computed_key_always_sits_between_01_and_97(self):
+		for base in (
+			"1700175000000",
+			"2700175000000",
+			"170012A001001",
+			"270012B001001",
+			"1700197500000",
+		):
+			with self.subTest(base=base):
+				key = dpae.compute_nir_key(base)
+				self.assertEqual(len(key), 2)
+				self.assertTrue(1 <= int(key) <= 97, key)
+
+	def test_a_base_that_is_not_thirteen_characters_is_a_caller_error(self):
+		for value in ("17001750000", "17001750000000", ""):
+			with self.subTest(value=value), self.assertRaises(dpae.DpaeConfigError):
+				dpae.compute_nir_key(value)
+
+	def test_the_birth_department_must_match_the_nir(self):
+		issues = support.issues_of(self._keyed(support.FICTIVE_NIR, birth_department_code="69"))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
+		self.assertIn("birth department", message)
+
+	def test_an_overseas_department_matches_its_two_digit_nir_code(self):
+		# 971 in the form, 97 in the NIR: the third digit is part of the commune.
+		self.assertEqual(
+			support.issues_of(self._keyed("1700197500000", birth_department_code="971")), []
+		)
+
+	def test_a_corse_nir_refuses_a_mainland_department(self):
+		issues = support.issues_of(self._keyed("170012A001001", birth_department_code="75"))
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+
+	def test_the_historic_corse_code_is_tolerated(self):
+		# A NIR recoded before 1976 carries 2A/2B where the form still says 20.
+		self.assertEqual(
+			support.issues_of(self._keyed("170012A001001", birth_department_code="20")), []
+		)
 
 	def test_thirteen_character_nir_requires_a_key(self):
-		fields = _fields(support.issues_of(self._employee("1700175000000", None)))
+		fields = _fields(support.issues_of(self._employee(support.FICTIVE_NIR, None)))
 		self.assertIn(f"{GROUP}.employee.nir_key", fields)
 
 	def test_wrong_key_for_a_fifteen_character_nir_is_refused(self):
-		fields = _fields(support.issues_of(self._employee("170017500000099", "01")))
+		fields = _fields(
+			support.issues_of(self._employee(support.FICTIVE_NIR + support.FICTIVE_NIR_KEY, "01"))
+		)
 		self.assertIn(f"{GROUP}.employee.nir_key", fields)
 
 	def test_non_numeric_key_inside_a_fifteen_character_nir_is_refused(self):
@@ -263,21 +355,21 @@ class TestNirRules(unittest.TestCase):
 		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
 
 	def test_sex_digit_must_be_one_or_two(self):
-		issues = support.issues_of(self._employee("900017500000099", None))
+		issues = support.issues_of(self._employee("900017500000040", None))
 		self.assertTrue(any("NIR structure" in issue.message for issue in issues))
 
 	def test_sex_digit_must_match_the_declared_sex(self):
 		# The fixture is male (sex code 1) with a NIR whose first digit is 1.
-		issues = support.issues_of(self._employee("1700175000000", "99", sex_code="2"))
+		issues = support.issues_of(self._keyed(support.FICTIVE_NIR, sex_code="2"))
 		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
 		self.assertIn("sex digit", message)
-		self.assertEqual(support.issues_of(self._employee("2700175000000", "99", sex_code="2")), [])
+		self.assertEqual(support.issues_of(self._keyed("2700175000000", sex_code="2")), [])
 
 	def test_month_and_year_must_match_the_birth_date(self):
 		# NIR 70/01 belongs to the 1970-01-01 birth date of the fixture.
 		for birth_date in ("1970-02-01", "1971-01-01"):
 			with self.subTest(birth_date=birth_date):
-				issues = support.issues_of(self._employee("1700175000000", "99", birth_date=birth_date))
+				issues = support.issues_of(self._keyed(support.FICTIVE_NIR, birth_date=birth_date))
 				message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
 				self.assertIn("does not match the declared birth date", message)
 
@@ -285,7 +377,7 @@ class TestNirRules(unittest.TestCase):
 		for month in ("00", "13"):
 			with self.subTest(month=month):
 				nir = f"1700{month}75000000"
-				issues = support.issues_of(self._employee(nir, "99"))
+				issues = support.issues_of(self._keyed(nir))
 				self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
 
 

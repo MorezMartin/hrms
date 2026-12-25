@@ -18,6 +18,12 @@ The three return services are GET requests with **path** parameters and an empty
 body: parameters are validated and encoded by :mod:`hrms.hr.dpae.config` before
 the URL exists, so an unusable value never reaches the network.
 
+Two HTTP guards are always on: a redirection is never followed (a 3xx answer is
+kept as a :class:`~hrms.hr.dpae.errors.DpaeHttpError`, so a 307 on a deposit can
+never re-send the flow elsewhere), and a gzip answer is inflated only within
+``DpaeConfig.max_response_bytes``, so a zip bomb is refused rather than expanded
+in memory.
+
 Nothing is sent at import or at construction time: the network is only reached
 when an explicit call is made. The password and the token are never logged, never
 returned and never included in a ``repr``: log lines only carry the operation,
@@ -31,6 +37,7 @@ import logging
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 from xml.sax.saxutils import escape
 
@@ -49,31 +56,72 @@ from .errors import (
 	DpaeConfigError,
 	DpaeHttpError,
 	DpaePayloadError,
+	DpaeResponseError,
 	DpaeTransportError,
 )
 from .xml_builder import payload_is_real_mode
 
 TOKEN_ELEMENT_NAMES = ("jeton", "token")
 
+#: Read size of one network chunk; only a memory guard, never a protocol limit.
+READ_CHUNK = 64 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+	"""Refuse every redirection: a 3xx answer stays an error for the caller.
+
+	The default handler replays the request on the ``Location`` target — a 307 or
+	308 would re-send a whole flow to whatever host the answer names. Returning
+	``None`` makes ``urllib`` fall through to its default error handler, which
+	raises :class:`urllib.error.HTTPError`; the status and the body are then kept
+	by :class:`DpaeHttpError` instead of being silently followed.
+	"""
+
+	def redirect_request(self, req, fp, code, msg, headers, newurl):
+		return None
+
+	def http_error_301(self, req, fp, code, msg, headers):
+		return None
+
+	http_error_302 = http_error_303 = http_error_307 = http_error_308 = http_error_301
+
 
 @dataclass
 class DpaeResponse:
-	"""Raw answer of a DPAE service, kept as received."""
+	"""Raw answer of a DPAE service, kept as received.
+
+	``body`` is the bytes on the wire; ``content`` is the same body after a
+	``Content-Encoding: gzip`` was inflated within the configured bound, and
+	stays ``None`` when the answer was not compressed. ``text`` reads ``content``
+	so a caller never has to decompress by hand.
+	"""
 
 	status: int
 	headers: dict
 	body: bytes
+	content: bytes | None = None
 
 	@property
 	def ok(self) -> bool:
 		return 200 <= self.status < 300
 
 	@property
+	def is_compressed(self) -> bool:
+		return "gzip" in (self.header("content-encoding") or "").lower()
+
+	@property
+	def payload(self) -> bytes:
+		"""Body to read: inflated content when the answer was gzip, else raw."""
+
+		return self.body if self.content is None else self.content
+
+	@property
 	def text(self) -> str:
+		data = self.payload
 		try:
-			return self.body.decode("utf-8")
+			return data.decode("utf-8")
 		except UnicodeDecodeError:
-			return self.body.decode(XML_ENCODING, "replace")
+			return data.decode(XML_ENCODING, "replace")
 
 	def header(self, name: str, default: str | None = None) -> str | None:
 		return self.headers.get(name.lower(), default)
@@ -88,7 +136,7 @@ class DpaeClient:
 		self.config = config
 		self._logger = logger or logging.getLogger(__name__)
 		self._token: str | None = None
-		self._opener = urllib.request.build_opener()
+		self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
 	# --- secrets ------------------------------------------------------------
 
@@ -115,23 +163,101 @@ class DpaeClient:
 	def _log(self, event: str, url: str, status, size: int) -> None:
 		self._logger.info("dpae %s %s -> %s (%d bytes)", event, url, status, size)
 
+	def _read_bounded(self, stream, limit: int, what: str) -> bytes:
+		"""Read ``stream`` up to ``limit`` bytes, refusing anything longer.
+
+		The read is chunked and stops one byte past the bound, so an oversized
+		answer costs ``limit + 1`` bytes of memory instead of its full size.
+		"""
+
+		chunks: list[bytes] = []
+		total = 0
+		while True:
+			remaining = limit + 1 - total
+			if remaining <= 0:
+				raise DpaeResponseError(
+					f"{what} exceeds the response bound of {limit} bytes "
+					"(DpaeConfig.max_response_bytes)"
+				)
+			chunk = stream.read(min(READ_CHUNK, remaining))
+			if not chunk:
+				break
+			total += len(chunk)
+			if total > limit:
+				raise DpaeResponseError(
+					f"{what} exceeds the response bound of {limit} bytes "
+					"(DpaeConfig.max_response_bytes)"
+				)
+			chunks.append(chunk)
+		return b"".join(chunks)
+
+	def _inflate(self, body: bytes, headers: dict) -> bytes | None:
+		"""Inflate a ``Content-Encoding: gzip`` body within the configured bound.
+
+		Returns ``None`` when the answer is not compressed. A body that claims
+		gzip but does not decode, or that inflates past
+		``DpaeConfig.max_response_bytes``, raises
+		:class:`~hrms.hr.dpae.errors.DpaeResponseError`: a returned payload is
+		never a truncated or half-inflated document.
+		"""
+
+		encoding = (headers.get("content-encoding") or "").strip().lower()
+		if not encoding:
+			return None
+		if encoding not in ("gzip", "x-gzip"):
+			raise DpaeResponseError(
+				f"unsupported Content-Encoding {encoding!r}: only gzip is documented for DPAE"
+			)
+
+		limit = self.config.max_response_bytes
+		decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+		chunks: list[bytes] = []
+		total = 0
+		try:
+			for start in range(0, len(body), READ_CHUNK):
+				piece = decompressor.decompress(body[start : start + READ_CHUNK], limit + 1 - total)
+				total += len(piece)
+				chunks.append(piece)
+				if total > limit or decompressor.unconsumed_tail:
+					raise DpaeResponseError(
+						f"inflated response exceeds the bound of {limit} bytes "
+						"(DpaeConfig.max_response_bytes)"
+					)
+			piece = decompressor.flush()
+		except zlib.error as exc:
+			raise DpaeResponseError(f"response announced as gzip does not decode: {exc}") from None
+
+		total += len(piece)
+		if total > limit:
+			raise DpaeResponseError(
+				f"inflated response exceeds the bound of {limit} bytes "
+				"(DpaeConfig.max_response_bytes)"
+			)
+		chunks.append(piece)
+		return b"".join(chunks)
+
 	def _request(self, url: str, *, headers: dict, method: str = "POST", data: bytes | None = None):
 		"""Perform one exchange, keeping the response body and the HTTP errors.
 
 		``data=None`` is what makes a GET body-less: ``urllib`` only sends a body
 		when ``data`` is not ``None``, so the return services carry no payload.
+
+		No redirection is followed (see :class:`_NoRedirectHandler`), and both the
+		received body and its gzip inflation are bounded by
+		``DpaeConfig.max_response_bytes``.
 		"""
 
 		request = urllib.request.Request(url, data=data, headers=headers, method=method)
 		event = method.lower()
+		limit = self.config.max_response_bytes
 		try:
 			with self._opener.open(request, timeout=self.config.timeout) as response:
-				body = response.read()
-				status = response.status
 				response_headers = {key.lower(): value for key, value in response.getheaders()}
+				body = self._read_bounded(response, limit, "response body")
+				status = response.status
 		except urllib.error.HTTPError as exc:
 			try:
-				error_body = exc.read() if exc.fp else b""
+				error_body = self._read_bounded(exc, limit, "error body") if exc.fp else b""
 			finally:
 				exc.close()
 			self._log(f"{event}-http-error", url, exc.code, len(error_body))
@@ -140,8 +266,9 @@ class DpaeClient:
 			self._log(f"{event}-transport-error", url, "-", 0)
 			raise DpaeTransportError(f"transport failure for {url}: {exc.reason}") from None
 
+		content = self._inflate(body, response_headers)
 		self._log(f"{event}-ok", url, status, len(body))
-		return DpaeResponse(status=status, headers=response_headers, body=body)
+		return DpaeResponse(status=status, headers=response_headers, body=body, content=content)
 
 	# --- authentication -----------------------------------------------------
 
@@ -196,7 +323,7 @@ class DpaeClient:
 			data=self.build_auth_body(),
 			headers={"Content-Type": AUTH_CONTENT_TYPE},
 		)
-		self._token = self.extract_token(response.body)
+		self._token = self.extract_token(response.payload)
 
 	# --- services -----------------------------------------------------------
 

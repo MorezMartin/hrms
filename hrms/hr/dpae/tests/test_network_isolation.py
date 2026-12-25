@@ -81,7 +81,7 @@ class TestNoExternalCall(unittest.TestCase):
 				"package = support.load_package()",
 				"assert package.build_dpae_xml is not None",
 				"config = package.DpaeConfig(",
-				"    siret='99999999999999', nom='FICTIF', prenom='Camille', motdepasse='fictif'",
+				"    siret='99999999999999', nom='FICTIF', prenom='Camille', motdepasse='fictif-loopback'",
 				")",
 				"client = package.DpaeClient(config)",
 				"assert client.has_token is False",

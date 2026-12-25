@@ -34,6 +34,9 @@ class Employee:
 	``nir`` accepts the 13-character base or the full 15 characters with the key
 	appended (``NAT/5491``). When it is 13 characters, ``nir_key`` is required;
 	when it is 15, the key is read from the value and ``nir_key`` may be omitted.
+	Either way the key is *verified*, never trusted: validation recomputes it with
+	the INSEE rule (``97 - NIR modulo 97``, ``2A``/``2B`` read as ``19``/``18``) and
+	compares ``birth_department_code`` with the department carried by the NIR.
 	"""
 
 	surname: str | None = None
@@ -50,7 +53,7 @@ class Employee:
 class Contract:
 	"""``FR_Contract`` block.
 
-	``contract_type`` is the ``NAT/5491`` contract type (``1`` CDI, ``2`` CDD,
+	``contract_type`` is the ``NAT/5491`` contract type (``1`` CDD, ``2`` CDI,
 	``3`` CTT): it drives the occupational-health exemption for a CTT and is
 	validated against those three values. ``nature_code`` is the value written
 	into ``FR_Contract.Nature.Code`` — the official example shows the label

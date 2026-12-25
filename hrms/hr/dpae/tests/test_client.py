@@ -418,5 +418,184 @@ class TestSecretHygiene(ClientTestCase):
 		self.assertIn("token=unset", repr(client))
 
 
+class TestNoRedirect(ClientTestCase):
+	"""A 3xx answer stays an error: the flow is never replayed elsewhere."""
+
+	def test_a_307_on_deposit_is_kept_as_an_error(self):
+		client = self.authenticated_client()
+		self.server.queue(307, b"", {"Location": "/deposer-dsn/1.0/"})
+		before = len(self.server.requests)
+		with self.assertRaises(dpae.DpaeHttpError) as raised:
+			client.deposit(support.build_flow())
+		self.assertEqual(raised.exception.status, 307)
+		# The refused deposit was sent once; nothing was replayed on the target.
+		self.assertEqual(len(self.server.requests), before + 1)
+		self.assertEqual(self.server.requests[-1]["path"], "/deposer-dsn/1.0/")
+
+	def test_every_documented_redirect_code_is_refused(self):
+		for code in (301, 302, 303, 307, 308):
+			with self.subTest(code=code):
+				server = support.LoopbackServer().__enter__()
+				self.addCleanup(server.__exit__, None, None, None)
+				server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
+				client = dpae.DpaeClient(support.fictional_config(server.base_url))
+				client.authenticate()
+				server.queue(code, b"", {"Location": f"{server.base_url}/deposer-dsn/1.0/"})
+				before = len(server.requests)
+				with self.assertRaises(dpae.DpaeHttpError) as raised:
+					client.deposit(support.build_flow())
+				self.assertEqual(raised.exception.status, code)
+				self.assertEqual(len(server.requests), before + 1)
+				self.assertEqual(len(server.requests), 2, "no second hop to the Location")
+
+	def test_a_redirect_on_a_get_is_also_kept_as_an_error(self):
+		client = self.authenticated_client()
+		self.server.queue(302, b"", {"Location": "/ailleurs"})
+		before = len(self.server.requests)
+		with self.assertRaises(dpae.DpaeHttpError) as raised:
+			client.list_returns_by_declarant("20260105123000")
+		self.assertEqual(raised.exception.status, 302)
+		self.assertEqual(len(self.server.requests), before + 1)
+		self.assertNotIn("/ailleurs", [r["path"] for r in self.server.requests])
+
+	def test_authentication_is_not_redirected_either(self):
+		self.server.queue(307, b"", {"Location": "/authentifier_dpae"})
+		client = _client(self.server)
+		with self.assertRaises(dpae.DpaeHttpError) as raised:
+			client.authenticate()
+		self.assertEqual(raised.exception.status, 307)
+		self.assertFalse(client.has_token)
+		self.assertEqual(len(self.server.requests), 1)
+
+
+class TestCompressedResponses(ClientTestCase):
+	"""A gzip answer is inflated within a configurable bound."""
+
+	DOCUMENT = b"<retours><retour code='AR'/></retours>"
+
+	def test_a_gzip_answer_is_decoded(self):
+		client = self.authenticated_client()
+		self.server.queue(200, gzip.compress(self.DOCUMENT, mtime=0), {"Content-Encoding": "gzip"})
+		response = client.list_returns_by_declarant("20260105123000")
+
+		self.assertTrue(response.is_compressed)
+		self.assertEqual(response.body, gzip.compress(self.DOCUMENT, mtime=0))
+		self.assertEqual(response.payload, self.DOCUMENT)
+		self.assertEqual(response.text, self.DOCUMENT.decode())
+		self.assertIn("<retour", response.text)
+
+	def test_a_plain_answer_is_not_touched(self):
+		client = self.authenticated_client()
+		self.server.queue(200, self.DOCUMENT, {"Content-Type": "application/xml"})
+		response = client.list_returns_by_declarant("20260105123000")
+		self.assertFalse(response.is_compressed)
+		self.assertIsNone(response.content)
+		self.assertEqual(response.payload, self.DOCUMENT)
+
+	def test_a_gzip_deposit_answer_is_decoded_too(self):
+		client = self.authenticated_client()
+		self.server.queue(200, gzip.compress(b"<accuse>ok</accuse>", mtime=0), {"Content-Encoding": "gzip"})
+		response = client.deposit(support.build_flow())
+		self.assertEqual(response.text, "<accuse>ok</accuse>")
+
+	def _client_with_bound(self, limit):
+		"""A client whose bound is small enough to be reached by the fixtures.
+
+		The token document is kept tiny on purpose: the bound applies to every
+		answer, authentication included, so a 51-byte token document would mask the
+		payload under test.
+		"""
+
+		self.server.queue(200, b"<jeton>t</jeton>")
+		return _client(self.server, max_response_bytes=limit)
+
+	def test_an_inflated_body_beyond_the_bound_is_refused(self):
+		client = self._client_with_bound(4096)
+		# 1 MiB of zeros compresses to about 1 KiB: a classic zip bomb shape.
+		inflated = b"0" * (1024 * 1024)
+		bomb = gzip.compress(inflated, mtime=0)
+		self.assertLess(len(bomb), len(inflated))
+		self.assertLess(len(bomb), 4096, "the compressed body itself must fit the bound")
+		client.authenticate()
+		self.server.queue(200, bomb, {"Content-Encoding": "gzip"})
+		with self.assertRaises(dpae.DpaeResponseError) as raised:
+			client.list_returns_by_declarant("20260105123000")
+		self.assertIn("bound", str(raised.exception))
+
+	def test_the_bound_is_configurable(self):
+		payload = gzip.compress(self.DOCUMENT, mtime=0)
+		with self.subTest(bound="wide enough"):
+			client = self._client_with_bound(len(payload) + 1)
+			client.authenticate()
+			self.server.queue(200, payload, {"Content-Encoding": "gzip"})
+			self.assertEqual(
+				client.list_returns_by_declarant("20260105123000").payload, self.DOCUMENT
+			)
+		with self.subTest(bound="one byte short"):
+			client = self._client_with_bound(len(self.DOCUMENT) - 1)
+			client.authenticate()
+			self.server.queue(200, payload, {"Content-Encoding": "gzip"})
+			with self.assertRaises(dpae.DpaeResponseError):
+				client.list_returns_by_declarant("20260105123000")
+
+	def test_an_uncompressed_body_beyond_the_bound_is_refused(self):
+		client = self._client_with_bound(32)
+		client.authenticate()
+		self.server.queue(200, b"x" * 64)
+		with self.assertRaises(dpae.DpaeResponseError):
+			client.list_returns_by_declarant("20260105123000")
+
+	def test_a_payload_announced_as_gzip_but_broken_is_refused(self):
+		client = self.authenticated_client()
+		self.server.queue(200, b"not gzip at all", {"Content-Encoding": "gzip"})
+		with self.assertRaises(dpae.DpaeResponseError):
+			client.list_returns_by_declarant("20260105123000")
+
+	def test_an_unknown_content_encoding_is_refused(self):
+		client = self.authenticated_client()
+		self.server.queue(200, b"<retours/>", {"Content-Encoding": "deflate"})
+		with self.assertRaises(dpae.DpaeResponseError):
+			client.list_returns_by_declarant("20260105123000")
+
+
+class TestDepositStructuralRefusals(ClientTestCase):
+	"""Root, nesting and multiplicity are checked before any network call."""
+
+	MARKER = b"FR_DUE_Upload.Test.Indicator"
+
+	def _payloads(self):
+		marker = self.MARKER
+		return {
+			"root": b"<F><" + marker + b">1</" + marker + b"></F>",
+			"root-wrapped": b"<Flux><FR_DUE_Upload><" + marker + b">1</" + marker
+			+ b"></FR_DUE_Upload></Flux>",
+			"nested": b"<FR_DUE_Upload><FR_DuesGroup><" + marker + b">1</" + marker
+			+ b"></FR_DuesGroup></FR_DUE_Upload>",
+			"multiple": b"<FR_DUE_Upload><" + marker + b">1</" + marker + b"><" + marker
+			+ b">1</" + marker + b"></FR_DUE_Upload>",
+		}
+
+	def test_each_structural_defect_is_refused_before_the_network(self):
+		client = self.authenticated_client(allow_real_deposit=True)
+		before = len(self.server.requests)
+		for label, payload in self._payloads().items():
+			with self.subTest(case=label), self.assertRaises(dpae.DpaePayloadError):
+				client.deposit(payload)
+		self.assertEqual(len(self.server.requests), before)
+
+	def test_a_nested_real_indicator_cannot_smuggle_a_real_flow(self):
+		# The nested copy is refused even when the direct one says "test".
+		client = self.authenticated_client(allow_real_deposit=True)
+		marker = self.MARKER
+		payload = (
+			b"<FR_DUE_Upload><" + marker + b">1</" + marker + b"><FR_DuesGroup><" + marker
+			+ b">120</" + marker + b"></FR_DuesGroup></FR_DUE_Upload>"
+		)
+		before = len(self.server.requests)
+		with self.assertRaises(dpae.DpaePayloadError):
+			client.deposit(payload)
+		self.assertEqual(len(self.server.requests), before)
+
+
 if __name__ == "__main__":
 	unittest.main()

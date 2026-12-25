@@ -141,7 +141,7 @@ class TestXmlShape(unittest.TestCase):
 		self.assertEqual(values["FR_Employer.URSSAF.Code"], "257")
 		self.assertEqual(values["FR_PersonIdentity.Surname.Text"], "TEST")
 		self.assertEqual(values["FR_NNI.NIR.Identifier"], "1700175000000")
-		self.assertEqual(values["FR_NNI.NIRKey.Text"], "99")
+		self.assertEqual(values["FR_NNI.NIRKey.Text"], support.FICTIVE_NIR_KEY)
 		self.assertEqual(values["FR_Birth.Date"], "1970-01-01")
 		self.assertEqual(values["FR_Contract.StartContract.Date"], "2015-07-17")
 		self.assertEqual(values["FR_Contract.StartContract.Time"], "12:30:00")
@@ -158,27 +158,30 @@ class TestNirRendering(unittest.TestCase):
 	def test_fifteen_character_nir_is_split_into_identifier_and_key(self):
 		dues = support.official_example_dues()
 		employee = dues.employee_groups[0].employee
-		employee.nir = "170017500000099"
+		employee.nir = support.FICTIVE_NIR + support.FICTIVE_NIR_KEY
 		employee.nir_key = None
 
 		root = ET.fromstring(support.build_flow(dues))
-		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1700175000000")
-		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), "99")
+		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), support.FICTIVE_NIR)
+		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), support.FICTIVE_NIR_KEY)
 
 	def test_thirteen_character_nir_keeps_the_separate_key(self):
 		dues = support.official_example_dues()
 		employee = dues.employee_groups[0].employee
-		employee.nir = "1700175000000"
-		employee.nir_key = "99"
+		employee.nir = support.FICTIVE_NIR
+		employee.nir_key = support.FICTIVE_NIR_KEY
 
 		root = ET.fromstring(support.build_flow(dues))
-		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1700175000000")
-		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), "99")
+		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), support.FICTIVE_NIR)
+		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), support.FICTIVE_NIR_KEY)
 
 	def test_split_nir_invents_nothing(self):
-		self.assertEqual(dpae.split_nir("1700175000000", "99"), ("1700175000000", "99"))
-		self.assertEqual(dpae.split_nir("170017500000099", None), ("1700175000000", "99"))
-		self.assertEqual(dpae.split_nir("1700175000000", None), ("1700175000000", None))
+		key = support.FICTIVE_NIR_KEY
+		self.assertEqual(dpae.split_nir(support.FICTIVE_NIR, key), (support.FICTIVE_NIR, key))
+		self.assertEqual(
+			dpae.split_nir(support.FICTIVE_NIR + key, None), (support.FICTIVE_NIR, key)
+		)
+		self.assertEqual(dpae.split_nir(support.FICTIVE_NIR, None), (support.FICTIVE_NIR, None))
 
 
 class TestTestModeGate(unittest.TestCase):
@@ -211,18 +214,75 @@ class TestTestModeGate(unittest.TestCase):
 		with self.assertRaises(TypeError):
 			support.build_flow(indicator="120")
 
+	def _document(self, indicator, *, prefix=""):
+		marker = f"{prefix}FR_DUE_Upload.Test.Indicator"
+		return (
+			f'<{prefix}FR_DUE_Upload xmlns:d="urn:x"><{marker}>{indicator}</{marker}>'
+			f"</{prefix}FR_DUE_Upload>"
+		).encode()
+
 	def test_real_payload_detection(self):
-		self.assertTrue(
-			dpae.payload_is_real_mode(b"<FR_DUE_Upload.Test.Indicator>120</FR_DUE_Upload.Test.Indicator>")
+		self.assertTrue(dpae.payload_is_real_mode(self._document("120")))
+		self.assertTrue(dpae.payload_is_real_mode(self._document("\n   120\n")))
+		self.assertFalse(dpae.payload_is_real_mode(self._document("1")))
+		self.assertEqual(dpae.read_test_indicator(self._document("1")), "1")
+		self.assertEqual(dpae.read_test_indicator(self._document("120")), "120")
+
+	def test_a_prefixed_flow_is_read_through_its_namespace(self):
+		self.assertEqual(dpae.read_test_indicator(self._document("120", prefix="d:")), "120")
+
+	def test_a_document_rooted_elsewhere_is_refused(self):
+		# The mode of a document that is not an FR_DUE_Upload flow proves nothing.
+		for payload in (
+			b"<FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>",
+			b"<F><FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator></F>",
+			b"<FR_DUE_UploadX><FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator></FR_DUE_UploadX>",
+		):
+			with self.subTest(payload=payload[:40]), self.assertRaises(dpae.DpaePayloadError) as raised:
+				dpae.read_test_indicator(payload)
+			self.assertIn("rooted on", str(raised.exception))
+
+	def test_a_nested_indicator_is_refused(self):
+		# Only a direct child of the root is the indicator the service reads.
+		payload = (
+			b"<FR_DUE_Upload><FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>"
+			b"<FR_DuesGroup><FR_DUE_Upload.Test.Indicator>120</FR_DUE_Upload.Test.Indicator>"
+			b"</FR_DuesGroup></FR_DUE_Upload>"
 		)
-		self.assertTrue(
-			dpae.payload_is_real_mode(
-				b"<FR_DUE_Upload.Test.Indicator>\n   120\n</FR_DUE_Upload.Test.Indicator>"
-			)
+		with self.assertRaises(dpae.DpaePayloadError) as raised:
+			dpae.read_test_indicator(payload)
+		self.assertIn("nested", str(raised.exception))
+
+	def test_an_indicator_only_nested_is_refused(self):
+		payload = (
+			b"<FR_DUE_Upload><FR_DuesGroup>"
+			b"<FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>"
+			b"</FR_DuesGroup></FR_DUE_Upload>"
 		)
-		self.assertFalse(
-			dpae.payload_is_real_mode(b"<FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>")
+		with self.assertRaises(dpae.DpaePayloadError):
+			dpae.read_test_indicator(payload)
+
+	def test_two_direct_indicators_are_refused(self):
+		payload = (
+			b"<FR_DUE_Upload><FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>"
+			b"<FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator></FR_DUE_Upload>"
 		)
+		with self.assertRaises(dpae.DpaePayloadError) as raised:
+			dpae.read_test_indicator(payload)
+		self.assertIn("2", str(raised.exception))
+
+	def test_an_unknown_indicator_value_is_refused(self):
+		for value in ("0", "2", "", "TST", "12O", "1200"):
+			with self.subTest(value=value):
+				with self.assertRaises(dpae.DpaePayloadError):
+					dpae.read_test_indicator(self._document(value))
+
+	def test_whitespace_cannot_mask_the_real_indicator(self):
+		# Surrounding and inner whitespace is stripped before the comparison, so a
+		# value written to look like a test indicator still reads as the real one.
+		for value in (" 120 ", "1 20", "\n120\n", "\t120"):
+			with self.subTest(value=value):
+				self.assertEqual(dpae.read_test_indicator(self._document(value)), "120")
 
 
 class TestNoFabrication(unittest.TestCase):
