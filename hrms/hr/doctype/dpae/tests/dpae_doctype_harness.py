@@ -798,7 +798,7 @@ def install():
 		store.controllers[doctype] = module
 	#: The ``DPAE`` controller module, kept under its historical name.
 	store.controller = store.controllers[DPAE_DOCTYPE]
-	#: The ``dpae_status`` projection of ``Timesheet Detail``: the module the
+	#: The generic ``status`` projection of ``Timesheet Detail``: the module the
 	#: controller imports, so it shares the same ``frappe`` double and the same
 	#: metadata.
 	store.line_status = importlib.import_module("hrms.hr.doctype.dpae.line_status")

@@ -9,10 +9,11 @@ double of :mod:`sales_order_hr_harness` and exercises the real report module:
 
 Covered, as the contract requires: the propagation of ``timesheet_detail`` to the
 rows, the lines whose parent timesheet is gone, the ``None`` dates, the existing
-sort, the DPAE status attached to a linked line, the absence of any DPAE state
-for a line without detail or for a non-HR session, the absence of a payroll
-identifier in the rows and in the report asset, and the HR-only action offered by
-that asset.
+sort, the generic ``status`` of the line and the declaration status attached to
+a linked line as two distinct columns — the latter read from ``DPAE.status``,
+never from a line field — the absence of any DPAE state for a line without
+detail or for a non-HR session, the absence of a payroll identifier in the rows
+and in the report asset, and the HR-only action offered by that asset.
 """
 
 from __future__ import annotations
@@ -81,7 +82,8 @@ class ReportShapeTest(ReportTestCase):
 		by_fieldname = {column["fieldname"]: column for column in columns}
 		self.assertEqual(by_fieldname["timesheet_detail"]["options"], "Timesheet Detail")
 		self.assertEqual(by_fieldname["dpae"]["options"], "DPAE")
-		self.assertIn("dpae_status", by_fieldname)
+		self.assertIn("line_status", by_fieldname)
+		self.assertIn("declaration_status", by_fieldname)
 
 	def test_the_columns_expose_no_payroll_identifier(self):
 		columns, *_ = self.run_report()
@@ -162,7 +164,7 @@ class DpaeStateTest(ReportTestCase):
 		_, data, *_ = self.run_report()
 		(row,) = self.rows_for(data, harness.DETAIL_ONE)
 		self.assertEqual(row["dpae"], harness.DPAE_NAME)
-		self.assertEqual(row["dpae_status"], "Brouillon")
+		self.assertEqual(row["declaration_status"], "Brouillon")
 
 	def test_every_status_of_the_vocabulary_is_displayed_as_is(self):
 		for status in ("Brouillon", "Validé", "Test", "Déclaré"):
@@ -171,13 +173,35 @@ class DpaeStateTest(ReportTestCase):
 				self.store.tables["DPAE"][harness.DPAE_NAME]["status"] = status
 				_, data, *_ = self.run_report()
 				(row,) = self.rows_for(data, harness.DETAIL_ONE)
-				self.assertEqual(row["dpae_status"], status)
+				self.assertEqual(row["declaration_status"], status)
 
-	def test_a_line_without_declaration_carries_no_dpae_key(self):
+	def test_the_generic_status_of_the_line_is_its_own_column(self):
+		_, data, *_ = self.run_report()
+		(row,) = self.rows_for(data, harness.DETAIL_ONE)
+		self.assertEqual(row["line_status"], "Submitted")
+		self.assertEqual(row["declaration_status"], "Brouillon")
+		self.assertNotEqual(row["line_status"], row["declaration_status"])
+
+	def test_a_declared_line_without_declaration_keeps_its_generic_status(self):
 		_, data, *_ = self.run_report()
 		(row,) = self.rows_for(data, harness.DETAIL_TWO)
+		self.assertEqual(row["line_status"], "Declared")
 		self.assertNotIn("dpae", row)
-		self.assertNotIn("dpae_status", row)
+		self.assertNotIn("declaration_status", row)
+
+	def test_the_declaration_status_is_read_from_the_declaration(self):
+		"""The line says ``Declared``, the DPAE says ``Validé``: the DPAE wins.
+
+		The declaration column must never be derived from the generic status of
+		the line, which is what the retired ``dpae_status`` field used to be.
+		"""
+
+		self.store.tables["Timesheet Detail"][harness.DETAIL_ONE]["status"] = "Declared"
+		self.store.tables["DPAE"][harness.DPAE_NAME]["status"] = "Validé"
+		_, data, *_ = self.run_report()
+		(row,) = self.rows_for(data, harness.DETAIL_ONE)
+		self.assertEqual(row["line_status"], "Declared")
+		self.assertEqual(row["declaration_status"], "Validé")
 
 	def test_a_row_without_timesheet_detail_carries_no_dpae_key(self):
 		_, data, *_ = self.run_report()
@@ -185,7 +209,7 @@ class DpaeStateTest(ReportTestCase):
 		self.assertTrue(without_detail)
 		for row in without_detail:
 			self.assertNotIn("dpae", row)
-			self.assertNotIn("dpae_status", row)
+			self.assertNotIn("declaration_status", row)
 
 	def test_a_non_hr_session_receives_no_dpae_state(self):
 		self.store.set_roles("Sales User")
@@ -193,7 +217,7 @@ class DpaeStateTest(ReportTestCase):
 		self.assertTrue(data)
 		for row in data:
 			self.assertNotIn("dpae", row)
-			self.assertNotIn("dpae_status", row)
+			self.assertNotIn("declaration_status", row)
 
 	def test_the_report_rows_never_carry_a_payroll_identifier(self):
 		_, data, *_ = self.run_report()
@@ -224,6 +248,12 @@ class ReportAssetTest(ReportTestCase):
 		source = self.asset()
 		self.assertIn('frappe.set_route("Form", "DPAE"', source)
 		self.assertIn("create_from_timesheet_detail", source)
+
+	def test_the_status_column_is_the_declaration_one(self):
+		source = self.asset()
+		self.assertIn("column.id == 'declaration_status'", source)
+		self.assertIn("data.declaration_status", source)
+		self.assertNotIn("dpae_status", source)
 
 	def test_the_status_column_shows_every_vocabulary_value(self):
 		source = self.asset()

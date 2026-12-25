@@ -36,11 +36,13 @@ server-side, non-whitelisted proof (:data:`DECLARATION_CONFIRMATION`) whose
 mirrors an existing declaration on the parent ``Timesheet``. No "deposited" or
 "real" state exists, and no URSSAF deposit is implemented here.
 
-Each stored save also projects the status on the ``Timesheet Detail`` line it
-declares, in the custom field ``dpae_status`` (``Non déclaré``, ``Brouillon``,
-``Validé``, ``Test``, ``Déclaré``) described by
-:mod:`hrms.hr.doctype.dpae.line_status`: a declaration is one line, so a
-partially covered timesheet must say which lines are declared. The projection is
+Each stored save also projects the state of the line it declares, in the generic
+custom field ``status`` described by :mod:`hrms.hr.doctype.dpae.line_status`: a
+line reads the ``status`` of its parent ``Timesheet``, or ``Declared`` once the
+declaration covering it is ``Déclaré``. The ``Brouillon``, ``Validé`` and
+``Test`` values stay in ``DPAE.status`` — they describe the payroll document,
+not the work — so a partially covered timesheet still says which lines are
+declared without duplicating the declaration vocabulary. The projection is
 written from ``on_update``, therefore **after** the row is stored, and never from
 ``validate``: an insert or an update this DocType refuses leaves every line
 status untouched, where a projection written during ``validate`` would have
@@ -48,10 +50,12 @@ declared the line of a declaration that never existed. It is one-way —
 :meth:`DPAE.project_line_status` writes the line, nothing on the line is read
 back into the declaration — and the parent aggregate keeps reading the
 declaration statuses themselves, so a line value forced into a payload can never
-declare a timesheet. A line loses its status as soon as it loses its
-declaration: removing the document resets it, and moving the link to another
-line of the same sheet resets the line it leaves, using the previous link
-captured before the update. Once it is ``Déclaré`` the declaration is frozen:
+declare a timesheet. A line loses ``Declared`` as soon as it loses its
+declaration: removing the document recomputes the line from its sheet and
+withdraws a parent ``Declared`` the declarations no longer prove, and moving the
+link to another line of the same sheet resets the line it leaves, using the
+previous link captured before the update. Once it is ``Déclaré`` the declaration
+is frozen:
 changing its line, its status or any field of the statement is refused before
 the save, so a ``Déclaré`` never reaches a line the service did not receive, and
 an unchanged re-save stays accepted.
@@ -88,6 +92,7 @@ from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
 from hrms.hr.doctype.dpae.line_status import (
 	reset_detail_status,
 	sync_detail_status,
+	uncovered_lines,
 )
 from hrms.hr.doctype.etablissement.etablissement import PREFILL_FIELDS
 from hrms.hr.dpae.config import DpaeConfig
@@ -113,8 +118,10 @@ CONFIG_ROLES = ("HR Manager", "System Manager")
 #: reaches that path: :func:`confirm_declaration` is not whitelisted.
 CONFIRMATION_ROLES = ("HR Manager", "System Manager")
 
-#: The one Timesheet status :func:`sync_timesheet_declared_status` may write.
+#: The one Timesheet status :func:`sync_timesheet_declared_status` may write, and
+#: the one :func:`withdraw_timesheet_declared_status` may take back.
 TIMESHEET_DECLARED_STATUS = "Declared"
+TIMESHEET_DRAFT_STATUS = "Draft"
 
 #: Timesheet statuses the transition must never overwrite: the work is cancelled,
 #: already billed or closed. A cancelled document is also caught by ``docstatus``.
@@ -419,58 +426,80 @@ class DPAE(Document):
 		self.project_line_status()
 
 	def project_line_status(self) -> None:
-		"""Mirror this declaration's status on its ``Timesheet Detail`` line.
+		"""Mirror this declaration's state on its ``Timesheet Detail`` line.
 
-		The line field is a projection of the declaration, never an input: each
-		stored save recomputes it from the status this document really carries,
-		so a ``Déclaré`` only ever reaches the line through
-		:func:`confirm_declaration` — the single path that writes that status.
+		The line field is derived, never an input: each stored save recomputes it
+		from the status this document really carries and from the status of the
+		sheet it belongs to, so ``Declared`` only ever reaches the line through
+		:func:`confirm_declaration` — the single path that writes ``Déclaré``.
 
 		The write is a column update on the line, not a save of the parent
 		``Timesheet``: a declaration never rewrites the sheet it belongs to, and
-		:func:`sync_timesheet_declared_status` stays the only parent transition.
+		:func:`sync_timesheet_declared_status` stays the only promotion. What a
+		save does withdraw is a ``Declared`` aggregate the declarations no longer
+		prove — a sheet left ``Declared`` by a declaration that moved away would
+		otherwise describe a coverage that is gone — and it does so before the
+		line is recomputed, so the line reads the sheet it ends up under.
 		"""
 
-		self.release_previous_line()
+		previous_detail, previous_timesheet = self.take_previous_link()
+		if previous_detail and previous_detail != self.timesheet_detail:
+			self.withdraw_timesheet_status(
+				previous_timesheet or self.timesheet,
+				undeclared_details=(previous_detail,),
+			)
+			reset_detail_status(previous_detail)
+		self.withdraw_timesheet_status(self.timesheet)
 		sync_detail_status(self.timesheet_detail, self.status)
 
+	def withdraw_timesheet_status(self, timesheet, undeclared_details=()) -> str | None:
+		"""Withdraw a parent ``Declared`` the declarations no longer prove."""
+
+		return withdraw_timesheet_declared_status(
+			timesheet, undeclared_details=undeclared_details
+		)
+
 	def remember_previous_line(self) -> None:
-		"""Capture the link this save is about to replace, before it is written.
+		"""Capture the links this save is about to replace, before it is written.
 
 		Read at the end of ``validate``, where the stored row still is the
-		previous one, and kept on ``flags`` — an attribute no column stores —
-		so :meth:`release_previous_line` never has to read the new link back
-		after the update. The projection consumes it, so a completed save leaves
-		no trace on ``flags``, and a refused ``validate`` never reaches this
-		call at all — a refused save does not even project.
+		previous one, and kept on ``flags`` — an attribute no column stores — so
+		:meth:`take_previous_link` never has to read the new links back after the
+		update. The projection consumes them, so a completed save leaves no trace
+		on ``flags``, and a refused ``validate`` never reaches this call at all —
+		a refused save does not even project.
 		"""
 
 		self.flags.dpae_previous_timesheet_detail = (
 			frappe.db.get_value("DPAE", self.name, "timesheet_detail") if self.name else None
 		)
+		self.flags.dpae_previous_timesheet = (
+			frappe.db.get_value("DPAE", self.name, "timesheet") if self.name else None
+		)
 
-	def release_previous_line(self) -> None:
-		"""Put the line this declaration leaves back to ``Non déclaré``.
-
-		``timesheet_detail`` stays editable, so HR may move a draft to another
-		line of the same sheet. The line it leaves is then covered by no
-		declaration at all, and a stored ``Validé`` there would claim one that
-		does not exist. The previous link is the one :meth:`remember_previous_line`
-		captured before the update — consumed here, never read back from the
-		database after the row moved — and nothing is written when the link did
-		not move, which keeps a plain re-save a no-op.
-		"""
+	def take_previous_link(self):
+		"""Consume the links :meth:`remember_previous_line` captured."""
 
 		flags = getattr(self, "flags", None)
 		if flags is None:
-			return
-		previous = flags.pop("dpae_previous_timesheet_detail", None)
-		if previous and previous != self.timesheet_detail:
-			reset_detail_status(previous)
+			return None, None
+		detail = flags.pop("dpae_previous_timesheet_detail", None)
+		timesheet = flags.pop("dpae_previous_timesheet", None)
+		return detail, timesheet
 
 	def on_trash(self):
-		"""A deleted declaration leaves no status behind on its line."""
+		"""A deleted declaration withdraws what it gave its line and its sheet.
 
+		The row still exists while ``on_trash`` runs, so the sheet is asked to
+		withdraw ``Declared`` as if this line were already uncovered, and the
+		line is then recomputed from its sheet — never read back from the
+		declaration being removed. A deletion therefore leaves no ``Declared``
+		behind, on the line or on the aggregate.
+		"""
+
+		self.withdraw_timesheet_status(
+			self.timesheet, undeclared_details=(self.timesheet_detail,)
+		)
 		reset_detail_status(self.timesheet_detail)
 
 	def validate_links(self):
@@ -995,8 +1024,8 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	declaration.
 
 	The rule is read from the declarations themselves and not from the
-	``dpae_status`` projection of the lines: the projection is derived, so a
-	value a client managed to force into a grid payload proves nothing, and this
+	``status`` projection of the lines: the projection is derived, so a value a
+	client managed to force into a grid payload proves nothing, and this
 	transition never writes a line field either — a parent status never replaces
 	the line statuses it aggregates.
 
@@ -1048,3 +1077,41 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 
 	frappe.db.set_value("Timesheet", timesheet, "status", TIMESHEET_DECLARED_STATUS)
 	return TIMESHEET_DECLARED_STATUS
+
+
+def withdraw_timesheet_declared_status(timesheet: str, *, undeclared_details=()) -> str | None:
+	"""Withdraw a parent ``Declared`` the declarations no longer prove.
+
+	``Declared`` is only ever an aggregate of proven ``Déclaré`` declarations, so
+	it must not outlive them: a sheet left ``Declared`` while one of its lines is
+	no longer covered returns to ``Draft``. This is what a removal, a
+	cancellation or a move calls, through :meth:`DPAE.project_line_status` and
+	:meth:`DPAE.on_trash`.
+
+	It only withdraws. Writing ``Declared`` stays the business of
+	:func:`sync_timesheet_declared_status`, with its HR role and its write
+	permission on the sheet: dropping a claim nobody can prove grants nothing, so
+	this path needs no gate of its own. ``undeclared_details`` names the lines
+	whose declaration is leaving and would still look covered in the table.
+
+	A cancelled document, and a sheet that is cancelled, billed or completed, is
+	left exactly as it is; a sheet that is not ``Declared`` is not touched. The
+	withdrawal returns the sheet to ``Draft`` and not to a previous status: the
+	aggregate never stored one, and ``Declared`` is the only status it ever
+	wrote. Returns the resulting status, ``None`` when there was nothing to do.
+	"""
+
+	if not timesheet:
+		return None
+
+	sheet = frappe.db.get_value("Timesheet", timesheet, ["status", "docstatus"], as_dict=True)
+	if not sheet:
+		return None
+	current = sheet.get("status")
+	if sheet.get("docstatus") == 2 or current != TIMESHEET_DECLARED_STATUS:
+		return current
+	if not uncovered_lines(timesheet, undeclared_details):
+		return current
+
+	frappe.db.set_value("Timesheet", timesheet, "status", TIMESHEET_DRAFT_STATUS)
+	return TIMESHEET_DRAFT_STATUS

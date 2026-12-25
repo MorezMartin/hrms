@@ -253,25 +253,43 @@ class TestDPAE(HRMSTestSuite):
 
 	def test_the_line_status_field_is_installed(self):
 		meta = frappe.get_meta("Timesheet Detail")
-		self.assertTrue(meta.has_field("dpae_status"))
+		self.assertTrue(meta.has_field("status"))
+		self.assertFalse(meta.has_field("dpae_status"))
 
-		field = meta.get_field("dpae_status")
+		field = meta.get_field("status")
 		self.assertEqual(field.fieldtype, "Select")
 		self.assertEqual(field.read_only, 1)
 		self.assertEqual(field.no_copy, 1)
-		self.assertEqual(field.options.split("\n"), ["Non déclaré", "Brouillon", "Validé", "Test", "Déclaré"])
+		self.assertEqual(field.default, "Draft")
+		self.assertEqual(
+			field.options.split("\n"),
+			[
+				"Draft",
+				"Sent",
+				"Declared",
+				"Submitted",
+				"Billed",
+				"Payslip",
+				"Completed",
+				"Cancelled",
+			],
+		)
 
-	def test_the_line_carries_the_status_of_its_declaration(self):
+	def test_the_line_carries_the_status_of_its_timesheet(self):
+		"""The declaration status stays in the DPAE; the line reads its sheet."""
+
 		doc = self.complete()
+		sheet_status = frappe.db.get_value("Timesheet", self.timesheet.name, "status")
 
 		self.assertEqual(
-			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "dpae_status"),
-			STATUS_VALIDATED,
+			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "status"),
+			sheet_status,
 		)
+		self.assertNotEqual(sheet_status, STATUS_VALIDATED)
 
 		confirm_declaration(doc.name, DECLARATION_CONFIRMATION)
 
 		self.assertEqual(
-			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "dpae_status"),
-			STATUS_DECLARED,
+			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "status"),
+			"Declared",
 		)

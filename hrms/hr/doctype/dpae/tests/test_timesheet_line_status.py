@@ -1,36 +1,37 @@
 # License: GNU General Public License v3. See license.txt
 
-"""The ``dpae_status`` field of ``Timesheet Detail``, replayed offline.
+"""The generic ``status`` field of ``Timesheet Detail``, replayed offline.
 
 ``bench`` is not available on this forge, so this suite installs the in-memory
 Frappe double of :mod:`dpae_doctype_harness`, from the repository root:
 
     python3 -m unittest discover -s hrms/hr/doctype/dpae/tests -p 'test_*.py'
 
-Every status — no declaration, draft, ``Validé``, ``Test``, and ``Déclaré``
-produced only by the server-side confirmation — the idempotent backfill of the
-existing lines, and the two guards that keep the value server-owned: the
-``Timesheet`` validate hook that rewrites a payload, and a parent ``Declared``
-transition that reads the declarations themselves so a forced line value cannot
-declare a sheet.
+The contract replaces the ``dpae_status`` projection by the generic ``status`` of
+the line: exactly the ``Timesheet.status`` vocabulary, the status of the parent
+sheet, and ``Declared`` only when the linked ``DPAE`` is ``Déclaré`` — a state
+the server-side confirmation alone produces. The declaration vocabulary
+(``Brouillon``, ``Validé``, ``Test``, ``Déclaré``) stays in ``DPAE.status`` and is
+never copied onto a line.
 
-The projection is written from ``on_update``, after the declaration is stored,
-so this suite also covers its atomicity: an insert refused by the mandatory check
-and an update refused by the link check leave every line status exactly as it
-was. ``AtomicityTest`` asserts it, and ``PersistenceGateRedControlTest`` proves it
-is new — the interrupted controller of ``8d93ad6`` is executed under the same
-double and really does declare the line of a refused insert.
+Covered here: the schema and the exact order of the options, the installation
+through ``get_custom_fields`` and the idempotent ``v16_0`` patch, every parent
+status, the four declaration statuses, the refusal of a client-authored value,
+the parent aggregate (promotion and withdrawal) and the atomicity of the
+projection — it is written from ``on_update``, after the declaration is stored,
+so an insert or an update this DocType refuses leaves every line untouched.
 
-The last three classes are the red controls against the commits this package
-builds on: ``270c1c7`` (``RedControlTest``) had no line status at all, ``8d93ad6``
-(``PersistenceGateRedControlTest``) projected from ``validate``, and ``00c6154``
-(``DeclaredIntegrityRedControlTest``) still let a ``Déclaré`` declaration move to
-another line or step back to ``Validé``. All three prove the behaviour is absent
-before, instead of asserting it is present now.
+``GenericStatusRedControlTest`` executes the ``line_status`` module of the base
+commit ``e94ebb6`` under the same double and shows it really does carry the
+former ``dpae_status`` model — a field named and worded otherwise, copying
+``Brouillon`` onto the line — so the new contract is proven absent before, not
+merely asserted present now. ``PersistenceGateRedControlTest`` and
+``DeclaredIntegrityRedControlTest`` replay the two earlier corrections the same
+way.
 
-A ``Déclaré`` declaration is frozen: ``DeclaredIntegrityTest`` covers the refused
-move, the refused status exit, the refused edit of a declared field and the
-accepted unchanged re-save, none of which writes a line status.
+``WithdrawalTest`` is the other half of the aggregate: a ``Declared`` sheet that
+loses a declaration is no longer fully covered, so it is put back to ``Draft``
+instead of keeping an orphan ``Declared``.
 """
 
 from __future__ import annotations
@@ -57,13 +58,14 @@ SETUP_PATH = os.path.join(REPO_ROOT, "hrms", "setup.py")
 PATCHES_PATH = os.path.join(REPO_ROOT, "hrms", "patches.txt")
 HOOKS_PATH = os.path.join(REPO_ROOT, "hrms", "hooks.py")
 CONTROLLER_PATH = os.path.join(REPO_ROOT, "hrms", "hr", "doctype", "dpae", "dpae.py")
+LINE_STATUS_PATH = os.path.join(REPO_ROOT, "hrms", "hr", "doctype", "dpae", "line_status.py")
 PATCH_PATH = os.path.join(
-	REPO_ROOT, "hrms", "patches", "v16_0", "add_dpae_status_to_timesheet_detail.py"
+	REPO_ROOT, "hrms", "patches", "v16_0", "add_status_to_timesheet_detail.py"
 )
 
-#: The commit this package builds on. Its behaviour is the red control's target.
-BASE_COMMIT = "270c1c771c8d11ebc578a182bb4c48c295b43727"
-#: The interrupted commit this correction replaces: it projected from ``validate``.
+#: The commit this package builds on: the former ``dpae_status`` model.
+BASE_COMMIT = "e94ebb611a0e715c74e1918e21a2c0f76546a0b2"
+#: The interrupted commit that already fixed the ``validate`` projection.
 INTERRUPTED_COMMIT = "8d93ad679480af56cbad07002862bf152f796f3e"
 #: The commit before the declared-content guard: a ``Déclaré`` still moved there.
 PRE_INTEGRITY_COMMIT = "00c6154b986c8df6abe3dd03caad5afdcfd07f08"
@@ -73,7 +75,20 @@ SECOND_DETAIL = "dpae-line-0003"
 #: A line of ``TIMESHEET`` that no declaration covers.
 THIRD_DETAIL = "dpae-line-0004"
 
-ALL_STATUSES = ["Non déclaré", "Brouillon", "Validé", "Test", "Déclaré"]
+#: The options of ``Timesheet.status``, as the contract lists them.
+TIMESHEET_STATUSES = [
+	"Draft",
+	"Sent",
+	"Declared",
+	"Submitted",
+	"Billed",
+	"Payslip",
+	"Completed",
+	"Cancelled",
+]
+
+#: The vocabulary of ``DPAE.status``, which never reaches a line.
+DECLARATION_STATUSES = ["Brouillon", "Validé", "Test", "Déclaré"]
 
 
 def forbidden(*args, **kwargs):
@@ -107,7 +122,16 @@ class LineStatusTestCase(unittest.TestCase):
 		return self.store.tables["Timesheet Detail"][detail]
 
 	def stored_line_status(self, detail=harness.DETAIL):
-		return self.line(detail).get("dpae_status")
+		return self.line(detail).get("status")
+
+	def sheet(self, name=harness.TIMESHEET):
+		return self.store.tables["Timesheet"][name]
+
+	def parent_status(self, status, name=harness.TIMESHEET):
+		"""Set the status of a sheet, as its own save would leave it."""
+
+		self.sheet(name)["status"] = status
+		return status
 
 	def add_line(self, name=SECOND_DETAIL, timesheet=harness.TIMESHEET):
 		self.store.tables["Timesheet Detail"][name] = {
@@ -128,12 +152,28 @@ class LineStatusTestCase(unittest.TestCase):
 
 		return harness.complete_declaration(self.store, **overrides)
 
+	def validated(self, **overrides):
+		"""A complete declaration stored as ``Validé``, as HR's own save leaves it."""
+
+		doc = self.complete(**overrides)
+		doc.status = "Validé"
+		doc.save()
+		return doc
+
+	def confirmed(self, detail=harness.DETAIL):
+		"""A genuinely confirmed declaration — the only path to ``Déclaré``."""
+
+		doc = self.validated()
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.stored_line_status(detail), "Declared")
+		return doc
+
 	def declare(self, detail=harness.DETAIL):
 		"""A declaration on ``detail`` whose status a deposit would have written.
 
 		No endpoint of this package produces ``Déclaré`` outside
-		:func:`confirm_declaration`, so this writes the column directly when a test
-		needs the state without walking the whole HR parcours.
+		:func:`confirm_declaration`, so this writes the column directly when a
+		test needs the state without walking the whole HR parcours.
 		"""
 
 		doc = self.controller.create_from_timesheet_detail(detail)
@@ -145,36 +185,51 @@ class LineStatusTestCase(unittest.TestCase):
 		self.line_status.sync_detail_status(detail, "Déclaré")
 		return doc
 
+	def delete_declaration(self, doc):
+		"""Run the deletion hook while the row is still in the table, as Frappe does."""
+
+		self.store.doctype_classes[harness.DPAE_DOCTYPE].on_trash(doc)
+		del self.store.tables[harness.DPAE_DOCTYPE][doc.name]
+
 
 class FieldSchemaTest(LineStatusTestCase):
 	"""The custom field says what the contract asks, and nothing more."""
 
-	def test_the_field_is_a_select_of_the_five_statuses(self):
+	def test_the_field_is_a_select_of_the_timesheet_statuses(self):
 		field = self.line_status.timesheet_detail_field()
-		self.assertEqual(field["fieldname"], "dpae_status")
+		self.assertEqual(field["fieldname"], "status")
 		self.assertEqual(field["fieldtype"], "Select")
-		self.assertEqual(field["options"].split("\n"), ALL_STATUSES)
+		self.assertEqual(field["options"].split("\n"), TIMESHEET_STATUSES)
+
+	def test_the_options_are_the_ones_of_the_contract(self):
+		# The module carries the list once: a drift from the contract shows up here.
+		self.assertEqual(list(self.line_status.TIMESHEET_STATUSES), TIMESHEET_STATUSES)
 
 	def test_the_field_is_server_owned(self):
 		field = self.line_status.timesheet_detail_field()
 		self.assertEqual(field["read_only"], 1)
 		self.assertEqual(field["no_copy"], 1)
-		self.assertEqual(field["default"], "Non déclaré")
+		self.assertEqual(field["default"], "Draft")
 
 	def test_the_field_is_listed_next_to_the_sales_order(self):
 		field = self.line_status.timesheet_detail_field()
 		self.assertEqual(field["in_list_view"], 1)
 		self.assertEqual(field["insert_after"], "sales_order")
 
-	def test_the_fieldname_is_not_the_business_status(self):
-		# ``status`` belongs to the parent Timesheet; a line must not shadow it.
-		field = self.line_status.timesheet_detail_field()
-		self.assertNotEqual(field["fieldname"], "status")
+	def test_the_fieldname_is_the_generic_status(self):
+		self.assertEqual(self.line_status.LINE_STATUS_FIELD, "status")
 
 	def test_every_call_returns_a_fresh_definition(self):
 		first = self.line_status.timesheet_detail_field()
 		first["read_only"] = 0
 		self.assertEqual(self.line_status.timesheet_detail_field()["read_only"], 1)
+
+	def test_the_former_dpae_field_is_retired(self):
+		"""No active ``dpae_status`` field is installed or referenced any more."""
+
+		for path in (LINE_STATUS_PATH, SETUP_PATH, PATCHES_PATH, PATCH_PATH):
+			with self.subTest(path=os.path.basename(path)):
+				self.assertNotIn("dpae_status", source_of(path))
 
 	def test_the_hrms_setup_installs_the_field(self):
 		source = source_of(SETUP_PATH)
@@ -186,9 +241,9 @@ class FieldSchemaTest(LineStatusTestCase):
 	def test_the_patch_is_registered_after_the_model_sync(self):
 		patches = source_of(PATCHES_PATH)
 		lines = [line.strip() for line in patches.splitlines()]
-		self.assertIn("hrms.patches.v16_0.add_dpae_status_to_timesheet_detail", lines)
+		self.assertIn("hrms.patches.v16_0.add_status_to_timesheet_detail", lines)
 		post_model_sync = patches.split("[post_model_sync]", 1)[1]
-		self.assertIn("hrms.patches.v16_0.add_dpae_status_to_timesheet_detail", post_model_sync)
+		self.assertIn("hrms.patches.v16_0.add_status_to_timesheet_detail", post_model_sync)
 
 	def test_the_patch_creates_the_field_then_backfills(self):
 		tree = ast.parse(source_of(PATCH_PATH))
@@ -204,21 +259,28 @@ class FieldSchemaTest(LineStatusTestCase):
 		for forbidden_module in ("urllib", "requests", "http", "socket", "erpnext"):
 			self.assertNotIn(forbidden_module, source)
 
+	def test_the_patch_drops_no_column_and_deletes_no_row(self):
+		"""Retiring a field is a code change, not a database deletion."""
+
+		source = source_of(PATCH_PATH)
+		lowered = source.lower()
+		for destructive in ("drop column", "drop_column", "delete_doc", "truncate", "db.delete"):
+			with self.subTest(statement=destructive):
+				self.assertNotIn(destructive, lowered)
+
 
 class InstallationTest(LineStatusTestCase):
 	"""The installation goes through Frappe and is idempotent."""
 
 	def test_the_field_is_created_once(self):
 		self.line_status.install_custom_field()
-		self.assertEqual(
-			list(self.store.custom_fields), [("Timesheet Detail", "dpae_status")]
-		)
+		self.assertEqual(list(self.store.custom_fields), [("Timesheet Detail", "status")])
 
 	def test_a_second_installation_adds_nothing(self):
 		self.line_status.install_custom_field()
-		first = dict(self.store.custom_fields[("Timesheet Detail", "dpae_status")])
+		first = dict(self.store.custom_fields[("Timesheet Detail", "status")])
 		self.line_status.install_custom_field()
-		second = self.store.custom_fields[("Timesheet Detail", "dpae_status")]
+		second = self.store.custom_fields[("Timesheet Detail", "status")]
 		self.assertEqual(len(self.store.custom_fields), 1)
 		self.assertEqual(first, second)
 
@@ -239,80 +301,123 @@ class InstallationTest(LineStatusTestCase):
 
 
 class SyncTest(LineStatusTestCase):
-	"""One line, one status, derived from the declaration it carries."""
+	"""One line, one status, derived from its sheet and its declaration."""
 
-	def test_a_line_without_declaration_is_undeclared(self):
-		self.assertEqual(self.line_status.line_status(harness.DETAIL), "Non déclaré")
+	def test_a_line_without_declaration_reads_its_sheet(self):
+		self.assertEqual(self.line_status.line_status(harness.DETAIL), "Draft")
 
-	def test_a_draft_declares_the_line_as_a_draft(self):
+	def test_a_draft_declaration_keeps_the_line_on_its_sheet(self):
 		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.assertEqual(self.stored_line_status(), "Brouillon")
+		# ``Brouillon`` belongs to the declaration: the line says ``Draft``.
+		self.assertEqual(self.stored_line_status(), "Draft")
 
-	def test_a_validated_declaration_marks_the_line_validated(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.assertEqual(self.stored_line_status(), "Validé")
+	def test_a_validated_declaration_keeps_the_line_on_its_sheet(self):
+		self.validated()
+		self.assertEqual(self.stored_line_status(), "Draft")
 
-	def test_a_test_declaration_marks_the_line_as_test(self):
+	def test_a_test_declaration_keeps_the_line_on_its_sheet(self):
 		doc = self.complete()
 		doc.status = "Test"
 		doc.save()
-		self.assertEqual(self.stored_line_status(), "Test")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_only_the_server_confirmation_declares_the_line(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.assertEqual(self.stored_line_status(), "Validé")
+		doc = self.validated()
+		self.assertEqual(self.stored_line_status(), "Draft")
 		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
-		self.assertEqual(self.stored_line_status(), "Déclaré")
+		self.assertEqual(self.stored_line_status(), "Declared")
 
 	def test_a_plain_save_cannot_declare_the_line(self):
 		doc = self.complete()
 		doc.status = "Déclaré"
 		with self.assertRaises(harness.ValidationError):
 			doc.save()
-		self.assertEqual(self.stored_line_status(), "Brouillon")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_a_test_flow_does_not_declare_the_line(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
+		doc = self.validated()
 		self.controller.generate_test_xml(doc.name)
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
+
+	def test_every_parent_status_is_mirrored(self):
+		self.validated()
+		for status in TIMESHEET_STATUSES:
+			if status == "Declared":
+				continue
+			with self.subTest(status=status):
+				self.parent_status(status)
+				self.line_status.sync_detail_status(harness.DETAIL)
+				self.assertEqual(self.stored_line_status(), status)
+
+	def test_a_parent_declared_is_never_inherited_without_proof(self):
+		"""``Declared`` aggregates proven declarations: a line cannot inherit it."""
+
+		self.parent_status("Declared")
+		self.line_status.sync_detail_status(harness.DETAIL)
+		self.assertEqual(self.stored_line_status(), "Draft")
+		self.assertEqual(
+			self.line_status.expected_line_status("Brouillon", "Declared"), "Draft"
+		)
+
+	def test_an_unknown_declaration_status_never_declares(self):
+		doc = self.validated()
+		self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"] = "Déposé"
+		self.line_status.sync_detail_status(harness.DETAIL)
+		self.assertEqual(self.stored_line_status(), "Draft")
+
+	def test_no_declaration_status_is_copied_onto_the_line(self):
+		"""``Brouillon``, ``Validé`` and ``Test`` stay in ``DPAE.status``."""
+
+		doc = self.complete()
+		for status in DECLARATION_STATUSES:
+			if status == "Déclaré":
+				continue
+			with self.subTest(status=status):
+				doc.status = status
+				doc.save()
+				self.assertNotIn(self.stored_line_status(), DECLARATION_STATUSES)
+				self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_the_declaration_touches_its_own_line_only(self):
 		self.add_line()
 		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.assertEqual(self.stored_line_status(harness.DETAIL), "Brouillon")
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Draft")
 		self.assertIsNone(self.stored_line_status(SECOND_DETAIL))
 
-	def test_the_sync_never_moves_the_parent_timesheet(self):
+	def test_the_sync_never_promotes_the_parent_timesheet(self):
 		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.assertEqual(self.store.db.get_value("Timesheet", harness.TIMESHEET, "status"), "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
 
-	def test_a_removed_declaration_undeclares_the_line(self):
+	def test_a_removed_declaration_puts_the_line_back_on_its_sheet(self):
 		doc = self.declare()
-		self.assertEqual(self.stored_line_status(), "Déclaré")
-		self.store.doctype_classes[harness.DPAE_DOCTYPE].on_trash(doc)
-		self.assertEqual(self.stored_line_status(), "Non déclaré")
+		self.assertEqual(self.stored_line_status(), "Declared")
+		self.parent_status("Submitted")
+		self.delete_declaration(doc)
+		self.assertEqual(self.stored_line_status(), "Submitted")
 
-	def test_a_moved_declaration_undeclares_the_line_it_leaves(self):
+	def test_a_moved_declaration_resets_the_line_it_leaves(self):
 		"""A line nobody declares any more must not keep claiming a status."""
 
 		self.add_line()
 		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.assertEqual(self.stored_line_status(), "Validé")
+		doc = self.validated()
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 		doc.timesheet_detail = SECOND_DETAIL
 		doc.save()
 
-		self.assertEqual(self.stored_line_status(), "Non déclaré")
-		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Draft")
+
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Declared")
+		self.assertEqual(self.stored_line_status(), "Draft")
+
+	def test_the_projection_writes_the_line_not_the_sheet(self):
+		doc = self.validated()
+		before = dict(self.sheet())
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.sheet(), before)
 
 	def test_the_sync_is_not_reachable_from_a_client(self):
 		for name in dir(self.line_status):
@@ -332,6 +437,114 @@ class SyncTest(LineStatusTestCase):
 			whitelisted,
 			{"create_from_timesheet_detail", "get_declarations", "generate_test_xml"},
 		)
+
+
+class ClientCannotForceTest(LineStatusTestCase):
+	"""The value is derived, so a payload cannot author it."""
+
+	def reconcile(self, rows, status=None):
+		doc = harness._dict(time_logs=rows, status=status)
+		self.line_status.reconcile_timesheet_detail_statuses(doc)
+		return rows
+
+	def test_the_hook_is_registered_on_the_timesheet(self):
+		source = source_of(HOOKS_PATH)
+		self.assertIn(
+			'"hrms.hr.doctype.dpae.line_status.reconcile_timesheet_detail_statuses"',
+			source,
+		)
+		self.assertIn('"Timesheet": {', source)
+
+	def test_a_forced_declared_is_rewritten_from_the_sheet(self):
+		self.controller.create_from_timesheet_detail(harness.DETAIL)
+		row = harness._dict(name=harness.DETAIL, status="Declared")
+		self.reconcile([row], status="Draft")
+		self.assertEqual(row.status, "Draft")
+
+	def test_a_line_without_name_reads_the_sheet(self):
+		row = harness._dict(name=None, status="Declared")
+		self.reconcile([row], status="Sent")
+		self.assertEqual(row.status, "Sent")
+
+	def test_the_hook_tolerates_the_event_name_frappe_passes(self):
+		rows = [harness._dict(name=harness.DETAIL, status="Declared")]
+		self.line_status.reconcile_timesheet_detail_statuses(
+			harness._dict(time_logs=rows, status="Draft"), "validate"
+		)
+		self.assertEqual(rows[0].status, "Draft")
+
+	def test_reconciling_writes_nothing_in_the_database(self):
+		before = dict(self.line())
+		self.reconcile([harness._dict(name=harness.DETAIL, status="Declared")], status="Draft")
+		self.assertEqual(self.line(), before)
+
+	def test_a_payload_cannot_claim_the_parent_declared(self):
+		"""A ``Declared`` sheet needs a ``Déclaré`` declaration on every line."""
+
+		self.controller.create_from_timesheet_detail(harness.DETAIL)
+		rows = [harness._dict(name=harness.DETAIL, status="Declared")]
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.reconcile(rows, status="Declared")
+		self.assertIn("Declared", str(raised.exception))
+		self.assertEqual(rows[0].status, "Declared")
+
+	def test_a_forced_line_status_cannot_declare_the_timesheet(self):
+		self.controller.create_from_timesheet_detail(harness.DETAIL)
+		self.line()["status"] = "Declared"
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_a_partial_sheet_stays_undeclared_whatever_the_lines_say(self):
+		self.add_line()
+		self.controller.create_from_timesheet_detail(harness.DETAIL)
+		self.line(harness.DETAIL)["status"] = "Declared"
+		self.line(SECOND_DETAIL)["status"] = "Declared"
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_two_declarations_of_one_sheet_keep_their_own_line(self):
+		"""Differing declarations never rewrite each other's line."""
+
+		self.add_line()
+		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
+		self.declare(harness.DETAIL)
+		second = self.store.new_doc(
+			harness.DPAE_DOCTYPE,
+			timesheet_detail=SECOND_DETAIL,
+			timesheet=harness.TIMESHEET,
+			employee=harness.EMPLOYEE,
+			employee_name=harness.EMPLOYEE_NAME,
+			company=harness.COMPANY,
+			sales_order=harness.SALES_ORDER,
+			etablissement=harness.ETABLISSEMENT,
+			status="Validé",
+			declared_on=harness.DECLARED_ON,
+			**harness.COMPLETE_DECLARATION,
+		)
+		second.insert()
+
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Declared")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Draft")
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Declared")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Draft")
+
+	def test_the_native_docstatus_is_not_used_as_a_status(self):
+		self.confirmed()
+		self.assertNotIn("docstatus", self.line())
+		self.assertNotIn("docstatus", source_of(LINE_STATUS_PATH))
+
+	def test_a_fully_proven_sheet_may_be_declared(self):
+		self.confirmed()
+		row = harness._dict(name=harness.DETAIL, status="Submitted")
+		self.reconcile([row], status="Declared")
+		self.assertEqual(row.status, "Declared")
 
 
 class AtomicityTest(LineStatusTestCase):
@@ -359,7 +572,7 @@ class AtomicityTest(LineStatusTestCase):
 		with self.assertRaises(harness.MandatoryError):
 			doc.insert()
 		self.assertIsNone(self.stored_line_status())
-		self.assertEqual(self.line_status.line_status(harness.DETAIL), "Non déclaré")
+		self.assertEqual(self.line_status.line_status(harness.DETAIL), "Draft")
 
 	def test_a_refused_insert_creates_no_declaration_at_all(self):
 		doc = self.draft()
@@ -372,28 +585,26 @@ class AtomicityTest(LineStatusTestCase):
 		self.add_line(THIRD_DETAIL)
 		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
 		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.assertEqual(self.stored_line_status(), "Brouillon")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 		doc = self.draft(timesheet_detail=SECOND_DETAIL)
 		with self.assertRaises(harness.MandatoryError):
 			doc.insert()
 
-		self.assertEqual(self.stored_line_status(), "Brouillon")
+		self.assertEqual(self.stored_line_status(), "Draft")
 		self.assertIsNone(self.stored_line_status(SECOND_DETAIL))
 		self.assertIsNone(self.stored_line_status(THIRD_DETAIL))
 
 	def test_a_refused_update_keeps_the_stored_status(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.assertEqual(self.stored_line_status(), "Validé")
+		doc = self.validated()
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 		# The same update, refused by the mandatory check after ``validate``.
 		doc.employee = None
 		with self.assertRaises(harness.MandatoryError):
 			doc.save()
 
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
 		self.assertEqual(
 			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "employee"), harness.EMPLOYEE
 		)
@@ -401,54 +612,45 @@ class AtomicityTest(LineStatusTestCase):
 	def test_a_refused_link_change_keeps_both_lines(self):
 		"""A move to a line of another sheet is refused: neither line moves."""
 
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.assertEqual(self.stored_line_status(), "Validé")
-
+		doc = self.validated()
 		doc.timesheet_detail = harness.OTHER_DETAIL
 		with self.assertRaises(harness.ValidationError):
 			doc.save()
 
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
 		self.assertIsNone(self.stored_line_status(harness.OTHER_DETAIL))
 		self.assertEqual(
 			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "timesheet_detail"),
 			harness.DETAIL,
 		)
 
-	def test_a_refused_link_change_does_not_undeclare_the_line_it_would_leave(self):
-		"""``release_previous_line`` only runs on a stored move, never before it."""
+	def test_a_refused_link_change_does_not_reset_the_line_it_would_leave(self):
+		"""The previous link is consumed on a stored move, never before it."""
 
 		self.add_line()
 		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
-		doc = self.complete()
-		doc.status = "Validé"
+		doc = self.validated()
 		doc.save()
-		doc.save()
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 		# Both the line and the sheet move, but the order no longer matches, so
-		# the update is refused — and the line this declaration would leave keeps
-		# the status its declaration still gives it.
+		# the update is refused — and no line is rewritten by the refusal.
+		before = dict(self.line())
 		doc.timesheet_detail = harness.OTHER_DETAIL
 		doc.timesheet = harness.OTHER_TIMESHEET
 		with self.assertRaises(harness.ValidationError):
 			doc.save()
 
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.line(), before)
 		self.assertIsNone(self.stored_line_status(harness.OTHER_DETAIL))
 
 	def test_a_refused_status_is_written_nowhere(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-
+		doc = self.validated()
 		doc.status = "Déposé"
 		with self.assertRaises(harness.ValidationError):
 			doc.save()
 
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
 		self.assertEqual(
 			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Validé"
 		)
@@ -493,7 +695,8 @@ class AtomicityTest(LineStatusTestCase):
 
 		writers = {
 			"project_line_status",
-			"release_previous_line",
+			"withdraw_timesheet_status",
+			"take_previous_link",
 			"reset_detail_status",
 			"sync_detail_status",
 		}
@@ -502,18 +705,107 @@ class AtomicityTest(LineStatusTestCase):
 		self.assertIn("on_update", methods)
 
 
+class WithdrawalTest(LineStatusTestCase):
+	"""A ``Declared`` sheet never outlives the declarations that prove it."""
+
+	def declared_sheet(self):
+		"""One line, one confirmed declaration, and the sheet promoted."""
+
+		self.confirmed()
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+		self.assertEqual(self.sheet()["status"], "Declared")
+		return self.store.get_doc(
+			harness.DPAE_DOCTYPE, next(iter(self.store.tables[harness.DPAE_DOCTYPE]))
+		)
+
+	def test_deleting_the_declaration_withdraws_the_aggregate(self):
+		doc = self.declared_sheet()
+		self.delete_declaration(doc)
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.stored_line_status(), "Draft")
+
+	def test_deleting_one_of_two_declarations_withdraws_the_aggregate(self):
+		self.add_line()
+		self.declare(harness.DETAIL)
+		second = self.declare(SECOND_DETAIL)
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+		self.delete_declaration(second)
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Declared")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Draft")
+
+	def test_a_link_change_withdraws_the_aggregate(self):
+		"""A ``Déclaré`` never moves, so the aggregate path is exercised alone.
+
+		The freeze refuses the link change itself (``DeclaredIntegrityTest``); this
+		is the entry point that change would take, and it must withdraw the sheet
+		the declarations no longer cover.
+		"""
+
+		self.declared_sheet()
+		self.assertEqual(
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			),
+			"Draft",
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_line_of_a_withdrawn_sheet_is_recomputed(self):
+		doc = self.declared_sheet()
+		self.delete_declaration(doc)
+		self.assertEqual(self.line_status.line_status(harness.DETAIL), "Draft")
+
+	def test_a_billed_sheet_is_never_withdrawn(self):
+		doc = self.declared_sheet()
+		self.parent_status("Billed")
+		self.delete_declaration(doc)
+		self.assertEqual(self.sheet()["status"], "Billed")
+
+	def test_a_completed_sheet_is_never_withdrawn(self):
+		doc = self.declared_sheet()
+		self.parent_status("Completed")
+		self.delete_declaration(doc)
+		self.assertEqual(self.sheet()["status"], "Completed")
+
+	def test_a_cancelled_document_is_never_withdrawn(self):
+		doc = self.declared_sheet()
+		self.sheet()["docstatus"] = 2
+		self.delete_declaration(doc)
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_a_sheet_that_is_not_declared_is_not_touched(self):
+		self.declare()
+		self.assertEqual(
+			self.controller.withdraw_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_withdrawal_exposes_no_endpoint(self):
+		self.assertFalse(
+			getattr(CONTROLLER.withdraw_timesheet_declared_status, "whitelisted", False)
+		)
+
+	def test_a_withdrawal_grants_no_status(self):
+		"""Withdrawing can only ever take ``Declared`` back, never write it."""
+
+		self.declare()
+		for status in TIMESHEET_STATUSES:
+			if status == "Declared":
+				continue
+			with self.subTest(status=status):
+				self.parent_status(status)
+				result = self.controller.withdraw_timesheet_declared_status(harness.TIMESHEET)
+				self.assertEqual(result, status)
+				self.assertEqual(self.sheet()["status"], status)
+
+
 class DeclaredIntegrityTest(LineStatusTestCase):
 	"""A ``Déclaré`` declaration is frozen; only an unchanged re-save passes."""
-
-	def confirmed(self, detail=harness.DETAIL):
-		"""A genuinely confirmed declaration — the only path to ``Déclaré``."""
-
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
-		self.assertEqual(self.stored_line_status(detail), "Déclaré")
-		return doc
 
 	def move_target(self):
 		"""A second line of the same sheet, carrying the same order."""
@@ -529,7 +821,7 @@ class DeclaredIntegrityTest(LineStatusTestCase):
 		self.assertEqual(
 			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Déclaré"
 		)
-		self.assertEqual(self.stored_line_status(), "Déclaré")
+		self.assertEqual(self.stored_line_status(), "Declared")
 
 	def test_an_unchanged_resave_moves_no_line(self):
 		self.add_line()
@@ -550,7 +842,7 @@ class DeclaredIntegrityTest(LineStatusTestCase):
 		self.assertIn("timesheet_detail", message)
 		self.assertIn("Déclaré", message)
 		# Neither the line it would leave nor the line it would reach moves.
-		self.assertEqual(self.stored_line_status(), "Déclaré")
+		self.assertEqual(self.stored_line_status(), "Declared")
 		self.assertIsNone(self.stored_line_status(target))
 		self.assertEqual(
 			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "timesheet_detail"),
@@ -568,7 +860,7 @@ class DeclaredIntegrityTest(LineStatusTestCase):
 				self.assertEqual(
 					self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Déclaré"
 				)
-				self.assertEqual(self.stored_line_status(), "Déclaré")
+				self.assertEqual(self.stored_line_status(), "Declared")
 				doc.status = "Déclaré"
 
 	def test_a_business_field_change_is_refused(self):
@@ -591,7 +883,7 @@ class DeclaredIntegrityTest(LineStatusTestCase):
 				self.assertEqual(
 					self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, fieldname), before
 				)
-				self.assertEqual(self.stored_line_status(), "Déclaré")
+				self.assertEqual(self.stored_line_status(), "Declared")
 
 	def test_the_refusal_never_quotes_the_nir(self):
 		doc = self.confirmed()
@@ -635,24 +927,22 @@ class DeclaredIntegrityTest(LineStatusTestCase):
 		"""The guard freezes ``Déclaré`` only: HR keeps editing what is not."""
 
 		target = self.move_target()
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
+		doc = self.validated()
 		doc.timesheet_detail = target
 		doc.save()
-		self.assertEqual(self.stored_line_status(), "Non déclaré")
-		self.assertEqual(self.stored_line_status(target), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
+		self.assertEqual(self.stored_line_status(target), "Draft")
 
 	def test_a_draft_can_still_be_edited(self):
 		doc = self.complete()
 		doc.contract_type = "1"
 		doc.start_time = "08:30"
 		doc.save()
-		self.assertEqual(self.stored_line_status(), "Brouillon")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 
 class BackfillTest(LineStatusTestCase):
-	"""Existing lines are initialised from their declarations, twice safely."""
+	"""Existing lines are initialised from their sheet and declaration, twice safely."""
 
 	def seeded_line(self, detail, declaration_status):
 		"""A pre-existing line, with its declaration and a wrong stored value."""
@@ -664,50 +954,53 @@ class BackfillTest(LineStatusTestCase):
 			timesheet=harness.TIMESHEET,
 			employee=harness.EMPLOYEE,
 			company=harness.COMPANY,
-			status=declaration_status,
+			status="Brouillon",
 			declared_on=harness.DECLARED_ON,
 			etablissement=harness.ETABLISSEMENT,
 			**harness.COMPLETE_DECLARATION,
 		)
 		doc.insert()
+		# The column as the confirmation workflow leaves it: a save cannot write it.
 		self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"] = declaration_status
-		self.line(detail)["dpae_status"] = "Déclaré"
+		self.line(detail)["status"] = "Completed"
 		return doc
 
-	def test_every_status_is_rebuilt_from_its_declaration(self):
+	def test_every_status_is_rebuilt_from_its_sheet_and_declaration(self):
 		harness.reset()
+		self.parent_status("Submitted")
 		self.seeded_line(harness.DETAIL, "Validé")
-		self.seeded_line(SECOND_DETAIL, "Test")
-		# ``OTHER_DETAIL`` carries no declaration either: it is initialised too.
+		self.seeded_line(SECOND_DETAIL, "Déclaré")
+		# ``OTHER_DETAIL`` belongs to the other sheet, also initialised.
 		written = self.line_status.backfill_detail_statuses()
 		self.assertEqual(written, 3)
-		self.assertEqual(self.stored_line_status(harness.DETAIL), "Validé")
-		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Test")
-		self.assertEqual(self.stored_line_status(harness.OTHER_DETAIL), "Non déclaré")
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Submitted")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Declared")
+		self.assertEqual(self.stored_line_status(harness.OTHER_DETAIL), "Draft")
 
-	def test_a_line_without_declaration_reads_undeclared(self):
+	def test_a_line_without_declaration_reads_its_sheet(self):
 		self.add_line()
-		self.line(SECOND_DETAIL)["dpae_status"] = "Déclaré"
+		self.parent_status("Sent")
+		self.line(SECOND_DETAIL)["status"] = "Declared"
 		self.assertEqual(self.line_status.backfill_detail_statuses(), 3)
-		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Non déclaré")
+		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Sent")
 
 	def test_the_backfill_is_idempotent(self):
 		self.seeded_line(harness.DETAIL, "Validé")
 		self.assertEqual(self.line_status.backfill_detail_statuses(), 2)
 		self.assertEqual(self.line_status.backfill_detail_statuses(), 0)
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_an_unknown_declaration_status_is_never_claimed(self):
 		self.seeded_line(harness.DETAIL, "Validé")
 		dpae_name = next(iter(self.store.tables[harness.DPAE_DOCTYPE]))
 		self.store.tables[harness.DPAE_DOCTYPE][dpae_name]["status"] = "Déposé"
 		self.line_status.backfill_detail_statuses()
-		self.assertEqual(self.stored_line_status(), "Non déclaré")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_a_bare_table_is_initialised_then_left_alone(self):
-		# The two seeded lines and the one of the other timesheet, none declared.
+		# The two seeded lines and the one of the other timesheet.
 		self.assertEqual(self.line_status.backfill_detail_statuses(), 2)
-		self.assertEqual(self.stored_line_status(), "Non déclaré")
+		self.assertEqual(self.stored_line_status(), "Draft")
 		self.assertEqual(self.line_status.backfill_detail_statuses(), 0)
 
 	def test_the_backfill_carries_no_secret(self):
@@ -719,90 +1012,6 @@ class BackfillTest(LineStatusTestCase):
 		# The declaration still carries its NIR: the projection did not move it.
 		dpae = next(iter(self.store.tables[harness.DPAE_DOCTYPE].values()))
 		self.assertEqual(dpae["nir"], harness.FICTIVE_NIR)
-
-
-class ClientCannotForceTest(LineStatusTestCase):
-	"""The value is derived, so a payload cannot author it."""
-
-	def reconcile(self, rows):
-		doc = harness._dict(time_logs=rows)
-		self.line_status.reconcile_timesheet_detail_statuses(doc)
-		return rows
-
-	def test_the_hook_is_registered_on_the_timesheet(self):
-		source = source_of(HOOKS_PATH)
-		self.assertIn(
-			'"hrms.hr.doctype.dpae.line_status.reconcile_timesheet_detail_statuses"',
-			source,
-		)
-		self.assertIn('"Timesheet": {', source)
-
-	def test_a_forced_declared_is_rewritten_from_the_draft(self):
-		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		row = harness._dict(name=harness.DETAIL, dpae_status="Déclaré")
-		self.reconcile([row])
-		self.assertEqual(row.dpae_status, "Brouillon")
-
-	def test_a_line_without_declaration_cannot_claim_any_status(self):
-		row = harness._dict(name=None, dpae_status="Déclaré")
-		self.reconcile([row])
-		self.assertEqual(row.dpae_status, "Non déclaré")
-
-	def test_the_hook_tolerates_the_event_name_frappe_passes(self):
-		rows = [harness._dict(name=harness.DETAIL, dpae_status="Déclaré")]
-		self.line_status.reconcile_timesheet_detail_statuses(
-			harness._dict(time_logs=rows), "validate"
-		)
-		self.assertEqual(rows[0].dpae_status, "Non déclaré")
-
-	def test_reconciling_writes_nothing_in_the_database(self):
-		before = dict(self.line())
-		self.reconcile([harness._dict(name=harness.DETAIL, dpae_status="Déclaré")])
-		self.assertEqual(self.line(), before)
-
-	def test_a_forced_line_status_cannot_declare_the_timesheet(self):
-		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.line()["dpae_status"] = "Déclaré"
-		self.assertEqual(
-			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
-		)
-		self.assertEqual(self.store.db.get_value("Timesheet", harness.TIMESHEET, "status"), "Draft")
-
-	def test_a_declared_line_of_the_right_kind_still_declares_the_timesheet(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
-		self.assertEqual(self.stored_line_status(), "Déclaré")
-		self.assertEqual(
-			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
-		)
-
-	def test_the_parent_transition_never_rewrites_the_line(self):
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
-		before = dict(self.line())
-		self.controller.sync_timesheet_declared_status(harness.TIMESHEET)
-		self.assertEqual(self.line(), before)
-
-	def test_a_partial_sheet_stays_undeclared_whatever_the_lines_say(self):
-		self.add_line()
-		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.line(harness.DETAIL)["dpae_status"] = "Déclaré"
-		self.line(SECOND_DETAIL)["dpae_status"] = "Déclaré"
-		self.assertEqual(
-			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
-		)
-
-	def test_a_cancelled_sheet_is_not_moved_by_a_forced_line(self):
-		self.controller.create_from_timesheet_detail(harness.DETAIL)
-		self.line()["dpae_status"] = "Déclaré"
-		self.store.tables["Timesheet"][harness.TIMESHEET]["status"] = "Cancelled"
-		self.assertEqual(
-			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Cancelled"
-		)
 
 
 class ReportExposureTest(LineStatusTestCase):
@@ -826,91 +1035,92 @@ class ReportExposureTest(LineStatusTestCase):
 		line = self.line()
 		for secret in ("nir", "nir_key", "motdepasse", "token"):
 			self.assertNotIn(secret, line)
-		self.assertEqual(line["dpae_status"], "Déclaré")
+		self.assertEqual(line["status"], "Declared")
 
 
-class RedControlTest(LineStatusTestCase):
-	"""The behaviour did not exist at the base commit, proven, not assumed."""
+class GenericStatusRedControlTest(LineStatusTestCase):
+	"""The generic status is new: at ``e94ebb6`` the field was ``dpae_status``.
+
+	The ``line_status`` module of the base commit is executed here, from the
+	commit itself and under the same double, so this is the pre-change behaviour
+	and not a re-reading of the sources: it carries another fieldname, another
+	vocabulary, and it really does copy a declaration status onto the line.
+	"""
 
 	@classmethod
 	def setUpClass(cls):
-		cls.base_sources = {}
-
-	@staticmethod
-	def base_source(path):
 		result = subprocess.run(
-			["git", "-C", REPO_ROOT, "show", f"{BASE_COMMIT}:{path}"],
+			["git", "-C", REPO_ROOT, "show", f"{BASE_COMMIT}:hrms/hr/doctype/dpae/line_status.py"],
 			capture_output=True,
 			text=True,
 			check=False,
 			timeout=60,
 		)
 		if result.returncode != 0:
-			raise unittest.SkipTest(f"cannot read {path} at {BASE_COMMIT}: {result.stderr.strip()}")
-		return result.stdout
+			raise unittest.SkipTest(f"cannot read the base line_status: {result.stderr.strip()}")
+		cls.base_source = result.stdout
+		module = types.ModuleType("line_status_base_under_test")
+		module.__file__ = LINE_STATUS_PATH
+		exec(compile(cls.base_source, module.__file__, "exec"), module.__dict__)
+		cls.base_module = module
 
-	def test_the_base_setup_has_no_timesheet_detail_custom_field(self):
-		source = self.base_source("hrms/setup.py")
-		self.assertNotIn("Timesheet Detail", source)
-		self.assertNotIn("timesheet_detail_field", source)
+	def test_the_base_field_is_not_the_generic_status(self):
+		field = self.base_module.timesheet_detail_field()
+		self.assertEqual(field["fieldname"], "dpae_status")
+		self.assertNotEqual(field["fieldname"], "status")
 
-	def test_the_base_patches_do_not_install_it(self):
-		source = self.base_source("hrms/patches.txt")
-		self.assertNotIn("add_dpae_status_to_timesheet_detail", source)
+	def test_the_base_options_are_the_declaration_vocabulary(self):
+		field = self.base_module.timesheet_detail_field()
+		options = field["options"].split("\n")
+		self.assertNotEqual(options, TIMESHEET_STATUSES)
+		self.assertEqual(options, ["Non déclaré", *DECLARATION_STATUSES])
 
-	def test_the_base_controller_has_no_line_sync(self):
-		source = self.base_source("hrms/hr/doctype/dpae/dpae.py")
-		self.assertNotIn("sync_detail_status", source)
-		self.assertNotIn("line_status", source)
-		self.assertNotIn("dpae_status", source)
+	def test_the_base_model_copies_a_declaration_status_onto_the_line(self):
+		"""Criterion 3 forbids it: the base model does it for every value."""
 
-	def test_the_base_line_status_module_does_not_exist(self):
+		for status in DECLARATION_STATUSES:
+			with self.subTest(status=status):
+				self.assertEqual(self.base_module.dpae_status_for(status), status)
+		self.assertEqual(
+			self.line_status.expected_line_status("Déclaré", "Draft"), "Declared"
+		)
+		self.assertEqual(self.line_status.expected_line_status("Brouillon", "Draft"), "Draft")
+
+	def test_the_base_projection_writes_another_column(self):
+		"""Run the base writer under the double: the new field stays untouched."""
+
+		self.base_module.sync_detail_status(harness.DETAIL, "Brouillon")
+		self.assertEqual(self.line().get("dpae_status"), "Brouillon")
+		self.assertIsNone(self.line().get("status"))
+
+	def test_the_base_module_has_no_parent_rule(self):
+		for name in ("expected_line_status", "uncovered_lines"):
+			self.assertFalse(
+				hasattr(self.base_module, name), f"the base module cannot carry {name}"
+			)
+		self.assertTrue(hasattr(self.line_status, "expected_line_status"))
+		self.assertTrue(hasattr(self.line_status, "uncovered_lines"))
+
+	def test_the_base_controller_cannot_withdraw_the_aggregate(self):
 		result = subprocess.run(
-			["git", "-C", REPO_ROOT, "cat-file", "-e", f"{BASE_COMMIT}:hrms/hr/doctype/dpae/line_status.py"],
+			["git", "-C", REPO_ROOT, "show", f"{BASE_COMMIT}:hrms/hr/doctype/dpae/dpae.py"],
 			capture_output=True,
 			text=True,
 			check=False,
 			timeout=60,
 		)
-		self.assertNotEqual(result.returncode, 0)
-
-	def test_the_base_hook_does_not_reconcile_the_lines(self):
-		source = self.base_source("hrms/hooks.py")
-		self.assertNotIn("reconcile_timesheet_detail_statuses", source)
-
-	def test_the_base_controller_leaves_the_line_untouched(self):
-		"""Run the base controller and check the line really kept no status.
-
-		The base module is executed from the commit itself, under the same double,
-		so this is the pre-change behaviour and not a re-reading of the sources.
-		"""
-
-		source = self.base_source("hrms/hr/doctype/dpae/dpae.py")
-		module = types.ModuleType("dpae_base_under_test")
-		module.__file__ = os.path.join(REPO_ROOT, "hrms", "hr", "doctype", "dpae", "dpae.py")
-		exec(compile(source, module.__file__, "exec"), module.__dict__)
-
-		self.assertFalse(hasattr(module, "sync_detail_status"))
-		self.assertFalse(hasattr(module.DPAE, "sync_line_status"))
-
-		saved = self.store.doctype_classes[harness.DPAE_DOCTYPE]
-		self.store.doctype_classes[harness.DPAE_DOCTYPE] = module.DPAE
-		try:
-			module.create_from_timesheet_detail(harness.DETAIL)
-		finally:
-			self.store.doctype_classes[harness.DPAE_DOCTYPE] = saved
-
-		self.assertNotIn("dpae_status", self.line())
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertNotIn("withdraw_timesheet_declared_status", result.stdout)
+		self.assertIn("withdraw_timesheet_declared_status", source_of(CONTROLLER_PATH))
 
 
 class PersistenceGateRedControlTest(LineStatusTestCase):
 	"""The gate is new: at ``8d93ad6`` the projection ran inside ``validate``.
 
 	The interrupted commit published the line status before the declaration was
-	stored, so an insert refused for a missing mandatory field still declared the
+	stored, so an insert refused for a missing mandatory field still wrote on the
 	line of a declaration that never existed. The controller of that commit is
-	executed here, from the commit itself and under the same double, which makes
-	this the pre-correction behaviour and not a re-reading of the sources.
+	executed here, from the commit itself and under the same double.
 	"""
 
 	def interrupted_source(self, path):
@@ -983,7 +1193,7 @@ class PersistenceGateRedControlTest(LineStatusTestCase):
 			)
 		)
 
-	def test_the_interrupted_controller_declares_the_line_of_a_refused_insert(self):
+	def test_the_interrupted_controller_writes_on_a_refused_insert(self):
 		module = self.load_interrupted_controller()
 		self.use_interrupted_controller(module)
 
@@ -991,9 +1201,9 @@ class PersistenceGateRedControlTest(LineStatusTestCase):
 
 		# No declaration was stored — and the line still says a draft exists.
 		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
-		self.assertEqual(self.stored_line_status(), "Brouillon")
+		self.assertIsNotNone(self.stored_line_status())
 
-	def test_the_corrected_controller_leaves_that_line_undeclared(self):
+	def test_the_corrected_controller_leaves_that_line_untouched(self):
 		"""The very same refused insert, through the controller under test."""
 
 		self.refused_insert()
@@ -1035,17 +1245,16 @@ class PersistenceGateRedControlTest(LineStatusTestCase):
 			doc.insert()
 
 		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertIsNotNone(self.stored_line_status())
 
 
 class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 	"""The frozen ``Déclaré`` is new: at ``00c6154`` both transitions landed.
 
 	The architect probes found a confirmed declaration could be pointed at
-	another line — projecting ``Déclaré`` on a line the service never received —
+	another line — projecting ``Declared`` on a line the service never received —
 	and could be stepped back to ``Validé``. The controller of that commit is
-	executed here, from the commit itself and under the same double, so this is
-	the pre-correction behaviour and not a re-reading of the sources.
+	executed here, from the commit itself and under the same double.
 	"""
 
 	def pre_integrity_source(self, path):
@@ -1076,27 +1285,16 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
 		)
 
-	def confirmed(self):
-		"""The ``Déclaré`` state, built by the corrected controller."""
-
-		doc = self.complete()
-		doc.status = "Validé"
-		doc.save()
-		CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
-		self.assertEqual(self.stored_line_status(), "Déclaré")
-		return doc
-
 	def move_target(self):
 		self.add_line()
 		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
 		return SECOND_DETAIL
 
 	def test_the_pre_integrity_source_has_no_guard(self):
-		self.assertNotIn(
-			"validate_declared_content", self.pre_integrity_source("hrms/hr/doctype/dpae/dpae.py")
-		)
+		source = self.pre_integrity_source("hrms/hr/doctype/dpae/dpae.py")
+		self.assertNotIn("validate_declared_content", source)
+		self.assertNotIn("DECLARED_FIELDS", source)
 		self.assertIn("validate_declared_content", source_of(CONTROLLER_PATH))
-		self.assertNotIn("DECLARED_FIELDS", self.pre_integrity_source("hrms/hr/doctype/dpae/dpae.py"))
 
 	def test_the_pre_integrity_controller_moves_a_declared_declaration(self):
 		target = self.move_target()
@@ -1108,8 +1306,8 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 		moved.save()
 
 		# The declaration left its line and declared the other one.
-		self.assertEqual(self.stored_line_status(harness.DETAIL), "Non déclaré")
-		self.assertEqual(self.stored_line_status(target), "Déclaré")
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Draft")
+		self.assertEqual(self.stored_line_status(target), "Declared")
 
 	def test_the_pre_integrity_controller_leaves_the_declared_status(self):
 		doc = self.confirmed()
@@ -1122,7 +1320,7 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 		self.assertEqual(
 			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Validé"
 		)
-		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_the_corrected_controller_refuses_that_move(self):
 		"""The very same move, through the controller under test."""
@@ -1133,7 +1331,7 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 		with self.assertRaises(harness.ValidationError):
 			doc.save()
 
-		self.assertEqual(self.stored_line_status(harness.DETAIL), "Déclaré")
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Declared")
 		self.assertIsNone(self.stored_line_status(target))
 
 	def test_a_guard_that_skips_the_stored_row_is_caught(self):
@@ -1151,7 +1349,7 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 		moved.timesheet_detail = target
 		moved.save()
 
-		self.assertEqual(self.stored_line_status(target), "Déclaré")
+		self.assertEqual(self.stored_line_status(target), "Declared")
 
 
 if __name__ == "__main__":

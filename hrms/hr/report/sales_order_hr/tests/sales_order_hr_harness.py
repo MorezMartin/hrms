@@ -223,6 +223,7 @@ class Store:
 				"name": DETAIL_ONE,
 				"parent": TIMESHEET_ONE,
 				"parenttype": "Timesheet",
+				"status": "Submitted",
 				"sales_order": SO_ONE,
 				"activity_type": "Consulting",
 				"from_time": f"{START} 09:00:00",
@@ -233,6 +234,7 @@ class Store:
 				"name": DETAIL_NO_DATE,
 				"parent": TIMESHEET_ONE,
 				"parenttype": "Timesheet",
+				"status": "Draft",
 				"sales_order": SO_ONE,
 				"activity_type": "Formation",
 				"from_time": None,
@@ -243,6 +245,7 @@ class Store:
 				"name": DETAIL_ORPHAN,
 				"parent": GONE_TIMESHEET,
 				"parenttype": "Timesheet",
+				"status": "Draft",
 				"sales_order": SO_ONE,
 				"activity_type": "Maintenance",
 				"from_time": f"{START} 10:00:00",
@@ -253,6 +256,7 @@ class Store:
 				"name": DETAIL_TWO,
 				"parent": TIMESHEET_TWO,
 				"parenttype": "Timesheet",
+				"status": "Declared",
 				"sales_order": SO_TWO,
 				"activity_type": "Développement",
 				"from_time": f"{START} 14:00:00",
@@ -304,6 +308,12 @@ class Store:
 				"nir": FICTIVE_NIR,
 				"nir_key": FICTIVE_NIR_KEY,
 			}
+		}
+		#: The rows a test may edit (a line status, a declaration status) are kept
+		#: aside so ``reset`` restores them, not only the tables it rebuilds.
+		self._seed_rows = {
+			doctype: {name: dict(row) for name, row in rows.items()}
+			for doctype, rows in self.tables.items()
 		}
 
 	def set_roles(self, *roles):
@@ -436,6 +446,8 @@ def install():
 
 def reset():
 	store = _STORE
+	for doctype, rows in store._seed_rows.items():
+		store.tables[doctype] = {name: dict(row) for name, row in rows.items()}
 	store.tables["DPAE"] = {
 		DPAE_NAME: {
 			"name": DPAE_NAME,

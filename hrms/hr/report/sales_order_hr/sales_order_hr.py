@@ -6,11 +6,16 @@
 
 Chaque ``Timesheet Detail`` rattachee a la commande apparait avec sa propre
 ligne, qui porte son ``timesheet_detail``, sa ``sales_order``, son ``employee``,
-son ``activity_type`` et ses bornes ``from_time``/``to_time``. La ligne affiche
-aussi la declaration DPAE qui la couvre, reduite a son nom et a son statut
-(``Brouillon``, ``Validé``, ``Test``, ``Déclaré``) : le NIR, le mot de passe et le jeton du
-brouillon ne quittent jamais le document, et une ligne sans ``Timesheet Detail``
-ne porte aucune action DPAE.
+son ``activity_type``, ses bornes ``from_time``/``to_time`` et son ``status``
+generique (``line_status``) : celui de sa feuille, ou ``Declared`` quand une
+declaration liee est declaree.
+
+La declaration DPAE qui couvre la ligne est affichee a part, reduite a son nom
+et a son propre statut (``Brouillon``, ``Validé``, ``Test``, ``Déclaré``), lu
+dans ``DPAE.status`` et jamais dans la ligne : le statut generique de la ligne et
+celui du document de declaration sont deux vocabulaires distincts. Le NIR, le
+mot de passe et le jeton du brouillon ne quittent jamais le document, et une
+ligne sans ``Timesheet Detail`` ne porte aucune action DPAE.
 """
 
 import itertools
@@ -55,7 +60,9 @@ def with_dpae_state(lines):
 		if not state:
 			continue
 		line['dpae'] = state['dpae']
-		line['dpae_status'] = state['status']
+		# The declaration's own status, from ``DPAE.status``: the generic status of
+		# the line is another column and is never replaced by this one.
+		line['declaration_status'] = state['status']
 	return lines
 
 
@@ -90,7 +97,8 @@ def get_columns():
 		{'fieldname' : 'timesheets', 'label': _('Timesheets'), 'fieldtype': 'Link', 'options': 'Timesheet', 'width': 80},
 		{'fieldname' : 'timesheet_detail', 'label': _('Timesheet Detail'), 'fieldtype': 'Link', 'options': 'Timesheet Detail', 'width': 160},
 		{'fieldname' : 'dpae', 'label': _('DPAE'), 'fieldtype': 'Link', 'options': 'DPAE', 'width': 160},
-		{'fieldname' : 'dpae_status', 'label': _('DPAE Status'), 'fieldtype': 'Data', 'width': 100},
+		{'fieldname' : 'line_status', 'label': _('Line Status'), 'fieldtype': 'Data', 'width': 100},
+		{'fieldname' : 'declaration_status', 'label': _('DPAE Status'), 'fieldtype': 'Data', 'width': 100},
 		{'fieldname' : 'from_time', 'label': _('From Time'), 'fieldtype': 'Datetime', 'width': 200},
 		{'fieldname' : 'to_time', 'label': _('To Time'), 'fieldtype': 'Datetime', 'width': 200},
 	]
@@ -304,7 +312,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 		tls = frappe.db.get_all(
 				'Timesheet Detail',
 				{'sales_order': sales_order, 'docstatus': ['<', '2'], 'activity_type': ['in', filters.get('activity_type')]},
-				['name', 'parent', 'sales_order', 'activity_type', 'from_time', 'to_time'],
+				['name', 'parent', 'sales_order', 'activity_type', 'from_time', 'to_time', 'status'],
 				order_by='from_time asc'
 				)
 		n_tls = frappe.db.count(
@@ -337,7 +345,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 		tls = frappe.db.get_all(
 				'Timesheet Detail',
 				{'sales_order': sales_order, 'docstatus': ['<', '2']},
-				['name', 'parent', 'sales_order', 'activity_type', 'from_time', 'to_time'],
+				['name', 'parent', 'sales_order', 'activity_type', 'from_time', 'to_time', 'status'],
 				order_by='from_time asc'
 				)
 		n_tls = frappe.db.count(
@@ -365,6 +373,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 				'activity_type': tl.get('activity_type'),
 				'from_time': tl.get('from_time'),
 				'to_time': tl.get('to_time'),
+				'line_status': tl.get('status'),
 				'indent': 2,
 			})
 			continue
@@ -375,6 +384,8 @@ def get_sales_order_links(sales_order=None, filters=None):
 			'from_time': tl.get('from_time'),
 			'to_time': tl.get('to_time'),
 			'activity_type': tl.get('activity_type'),
+			# The generic status of the line, read on the row itself.
+			'line_status': tl.get('status'),
 		})
 		tss.append(ts)
 	employees = [rq['employee'] for rq in srqs]
@@ -437,6 +448,8 @@ def get_sales_order_links(sales_order=None, filters=None):
 					'activity_type': ts['activity_type'],
 					'from_time': ts['from_time'],
 					'to_time': ts['to_time'],
+					# The generic status of the line, carried with the line itself.
+					'line_status': ts.get('line_status'),
 					})
 		for srq, sa, ts in itertools.zip_longest(srq_s, sa_s, ts_s):
 			if srq is None:

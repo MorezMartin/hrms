@@ -198,8 +198,10 @@ frappe.query_reports["Sales Order HR"] = {
 			};
 		};
 			// data is the whole report row; row is its index in the data table.
-		if (column.id == 'dpae_status') {
-			const status = data && data.dpae_status;
+		// ``declaration_status`` is the status of the DPAE document itself; the
+		// generic ``line_status`` of the line is another column and is not coloured.
+		if (column.id == 'declaration_status') {
+			const status = data && data.declaration_status;
 			if (!status || !has_dpae_role()) {
 				return "";
 			}
