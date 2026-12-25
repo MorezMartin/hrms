@@ -23,21 +23,37 @@ period when its own window overlaps the requested one, both bounds included.
 Using a Timesheet directly is what the Timesheet form does; the period is what
 the ``Sales Order HR`` report offers, from its own date filters.
 
-The second action is in **test mode only**, and the URSSAF transport stays
-server-side. A flow is built with ``Test.Indicator = 1`` and a real-mode flow is
-refused before it could be sent; ``allow_real_deposit`` is never set by this
-package. The transport itself lives behind :func:`set_deposit_transport`: a
-module-level registry, not whitelisted, that no HTTP parameter can reach.
-Without an adapter — the default, and the state of a bench whose subscriber
-account and accepted-response schema are not confirmed — every item answers
-``transport_required`` and **nothing is written**. An adapter injected
-server-side may answer; only an explicit ``accepted is True``
-(:class:`DepositAnswer`) then calls the existing
-:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration` with its server-side
-proof, which stores ``Déclaré``, projects the line and promotes the parent
-``Timesheet`` once every line is covered. Any transport, validation, permission
-or confirmation error annuls that one declaration — its status stays the one it
-had — and the other items carry on with their own result.
+The second action is in **test mode only**, and it keeps three separate things
+apart: the flow, the transport and the proof.
+
+* A flow is built with ``Test.Indicator = 1`` and a real-mode flow is refused
+  before it could be sent; ``allow_real_deposit`` is never set by this package.
+* The transport (:func:`set_deposit_transport`, module-level, never whitelisted)
+  answers a :class:`DepositResponse`: the raw HTTP status, headers and body the
+  service returned. It carries **no** acceptance and **no** proof — a transport
+  can only say what the socket got.
+* A separate validator (:func:`set_deposit_validator`, module-level, never
+  whitelisted) applies the confirmed response contract to that raw answer.
+  :func:`validate_deposit_answer` — non-whitelisted too — runs it and is the
+  **only** caller of
+  :func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`: it builds a
+  :class:`DepositProof` from a validated acceptance, and that proof, not the
+  adapter, is what produces ``Déclaré``.
+
+Both are absent by default, which is the state of a bench whose subscriber
+account and accepted-response schema are not confirmed: every item then answers
+``transport_required`` (or ``validation_required`` when only the transport is
+installed) and **nothing is written** — not even a flow is built. An adapter
+alone can never declare a hire, and the tests inject the transport and the
+validator separately. Any transport, validation, permission or confirmation
+error annuls that one declaration — its status stays the one it had — and the
+other items carry on with their own result.
+
+No motif returned by this module is ever the text of an exception: every reason
+is one of the module's own whitelisted messages (:data:`REASONS`), the field
+name of a rejected column when the whitelist knows it, and nothing else. A
+``frappe.ValidationError`` quoting a NIR or a password therefore cannot reach
+the browser.
 """
 
 from __future__ import annotations
@@ -82,31 +98,119 @@ ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 #: The outcome of one deposit, one per declaration.
 OUTCOME_DEPOSITED = "deposited"
 OUTCOME_TRANSPORT_REQUIRED = "transport_required"
+OUTCOME_VALIDATION_REQUIRED = "validation_required"
 OUTCOME_REFUSED = "refused"
 OUTCOME_SKIPPED = "skipped"
 OUTCOME_ERROR = "error"
 
-#: Motif carried by every element while no transport is configured.
-TRANSPORT_REQUIRED_REASON = "aucun transport URSSAF configuré côté serveur : aucun dépôt n'a été tenté"
+
+# --- Motif whitelist ---------------------------------------------------------
+#: Every motif this module may return, by code. The browser only ever sees one
+#: of these strings: an exception contributes at most a fieldname that appears
+#: in :data:`SAFE_FIELDS`, never its own text. A message quoting a NIR, a
+#: password or a token therefore has no way out of the server.
+REASONS = {
+	"cancelled_sheet": "feuille de temps annulée",
+	"no_employee": "la feuille de temps ne porte aucun salarié",
+	"no_company": "la feuille de temps ne porte aucune société",
+	"duplicate": "{dpae} couvre déjà cette ligne",
+	"unknown_dpae": "la déclaration demandée n'existe pas",
+	"status_not_eligible": "statut {status} : seules les déclarations Validé sont déposées",
+	"transport_required": "aucun transport URSSAF configuré côté serveur : aucun dépôt n'a été tenté",
+	"validator_required": ("aucun validateur de réponse confirmé côté serveur : aucun dépôt n'a été tenté"),
+	"answer_invalid": "le transport n'a pas retourné une réponse HTTP brute exploitable",
+	"answer_refused": "la réponse du service n'a pas été validée par le contrat de réponse",
+	"validation_refused": "validation refusée par le serveur",
+	"validation_refused_field": "validation refusée sur le champ « {field} »",
+	"permission_refused": "opération refusée : permission insuffisante",
+	"operation_refused": "opération refusée par le serveur",
+}
+
+#: The only column names a motif may quote: the fields of the ``DPAE`` doctype
+#: and the selectors of these endpoints. A fieldname outside this set is dropped
+#: rather than echoed.
+SAFE_FIELDS = frozenset(
+	{
+		"ape_code",
+		"birth_date",
+		"birth_department_code",
+		"birth_town",
+		"christian_name",
+		"company",
+		"contract_type",
+		"declared_on",
+		"employee",
+		"employee_name",
+		"employer_phone_number",
+		"employer_postal_code",
+		"employer_street_designation",
+		"employer_town",
+		"end_date",
+		"etablissement",
+		"health_service_code",
+		"name",
+		"names",
+		"nature_code",
+		"nir",
+		"nir_key",
+		"sales_order",
+		"siret",
+		"start_date",
+		"start_time",
+		"status",
+		"timesheet",
+		"timesheet_detail",
+		"urssaf_code",
+	}
+)
+
+#: ``Champ « field » : message`` — the prefix ``_throw`` writes. Only the field
+#: is read from it, and only when :data:`SAFE_FIELDS` knows it.
+FIELD_PREFIX = re.compile(r"^Champ « ([^»]{1,64}) »")
 
 
 # --- One report line ---------------------------------------------------------
 
 
-def _reason(exc) -> str:
-	"""A motif safe to return for a refusal, never a raw payload.
+def motif(code: str, **values) -> str:
+	"""The whitelisted motif of ``code``, formatted, and nothing else."""
 
-	Only this package's own validation messages are echoed: they name Frappe
-	fields and never quote the NIR, a password or a token. Any other exception
-	is reported by its class, because an unexpected message could carry a value
-	the caller has no business seeing.
+	try:
+		text = REASONS[code]
+	except KeyError:
+		text = REASONS["operation_refused"]
+	if values:
+		text = text.format(**values)
+	return " ".join(str(text).split())[:MAX_REASON_LENGTH]
+
+
+def _reason(exc) -> str:
+	"""A whitelisted motif for a refusal, never the text an exception carried.
+
+	The message of an exception is untrusted: a validation raised while a
+	secret is in scope can quote it. So the text is *read* for one thing only —
+	the Frappe fieldname of a ``Champ « … » : …`` rejection, kept when
+	:data:`SAFE_FIELDS` knows it — and the motif is then built from
+	:data:`REASONS`. Everything else, including the class of the exception,
+	stays on the server.
 	"""
 
+	if isinstance(exc, frappe.PermissionError):
+		return motif("permission_refused")
 	if isinstance(exc, frappe.ValidationError):
-		message = str(exc)
-	else:
-		message = _("opération refusée ({0})").format(type(exc).__name__)
-	return " ".join(str(message).split())[:MAX_REASON_LENGTH]
+		field = _safe_field(exc)
+		return motif("validation_refused_field", field=field) if field else motif("validation_refused")
+	return motif("operation_refused")
+
+
+def _safe_field(exc) -> str | None:
+	"""The whitelisted fieldname a validation error names, or ``None``."""
+
+	match = FIELD_PREFIX.match(" ".join(str(exc).split()))
+	if not match:
+		return None
+	field = match.group(1).strip()
+	return field if field in SAFE_FIELDS else None
 
 
 def _iso_date(value) -> str | None:
@@ -132,7 +236,10 @@ def create_dpae_batch(timesheet=None, start_date=None, end_date=None) -> dict:
 	also sent. A period is two ISO bounds, inclusive, at most
 	:data:`MAX_PERIOD_DAYS` long, and it selects ``Timesheet`` records whose own
 	``start_date``/``end_date`` window overlaps it — the dates of the sheets, not
-	the dates of their lines.
+	the dates of their lines. ``end_date`` is not a required field of
+	``Timesheet``: a sheet whose ``end_date`` is empty or SQL ``NULL`` is a
+	one-day window at its ``start_date``, and the query asks the database for
+	those rows explicitly rather than losing them on a ``NULL`` comparison.
 
 	Eligible lines are the ``Timesheet Detail`` rows of those sheets that carry
 	an employee and a company and no declaration yet. An already covered line is
@@ -161,13 +268,13 @@ def create_dpae_batch(timesheet=None, start_date=None, end_date=None) -> dict:
 		detail = line.get("name")
 		sheet = sheets.get(line.get("parent")) or {}
 		if sheet.get("docstatus") == 2:
-			skipped.append({"timesheet_detail": detail, "reason": _("feuille de temps annulée")})
+			skipped.append({"timesheet_detail": detail, "reason": motif("cancelled_sheet")})
 			continue
 		if not sheet.get("employee"):
 			errors.append(
 				{
 					"timesheet_detail": detail,
-					"reason": _("la feuille de temps {0} ne porte aucun salarié").format(line.get("parent")),
+					"reason": motif("no_employee"),
 				}
 			)
 			continue
@@ -175,7 +282,7 @@ def create_dpae_batch(timesheet=None, start_date=None, end_date=None) -> dict:
 			errors.append(
 				{
 					"timesheet_detail": detail,
-					"reason": _("la feuille de temps {0} ne porte aucune société").format(line.get("parent")),
+					"reason": motif("no_company"),
 				}
 			)
 			continue
@@ -185,7 +292,7 @@ def create_dpae_batch(timesheet=None, start_date=None, end_date=None) -> dict:
 				{
 					"timesheet_detail": detail,
 					"dpae": declaration.get("dpae"),
-					"reason": _("{0} couvre déjà cette ligne").format(declaration.get("dpae")),
+					"reason": motif("duplicate", dpae=declaration.get("dpae")),
 				}
 			)
 			continue
@@ -263,20 +370,33 @@ def _selected_sheet(timesheet: str) -> dict:
 def _sheets_within(start: str, end: str) -> dict:
 	"""Sheets whose own ``start_date``/``end_date`` window overlaps the period.
 
-	The SQL filter narrows on the same two bounds; the overlap is checked again,
-	in Python and inclusive, so the bound is proven rather than inferred from the
-	operator a database happens to support — and a sheet without an end date
-	counts as a one-day window. A cancelled sheet is kept here, so its lines are
-	reported as skipped with a motif instead of disappearing from the answer.
+	The SQL filter asks the database for the same overlap, inclusive on both
+	bounds, and it explicitly includes the sheets whose ``end_date`` is empty or
+	SQL ``NULL``: a comparison against ``NULL`` is never true, so without that
+	branch the very sheets the one-day rule is about would never come back and
+	the Python fallback could not rescue them. ``end_date`` is not a required
+	field of ``Timesheet``, so this is the normal case, not an edge one.
+
+	The overlap is then checked again, in Python and inclusive, so the bound is
+	proven rather than inferred from the operator a database happens to support
+	— and a sheet without an end date counts as a one-day window at its start.
+	A cancelled sheet is kept here, so its lines are reported as skipped with a
+	motif instead of disappearing from the answer.
 	"""
 
 	rows = (
 		frappe.db.get_all(
 			"Timesheet",
-			filters={
-				"start_date": ("<=", end),
-				"end_date": (">=", start),
-			},
+			filters=[
+				["Timesheet", "start_date", "<=", end],
+				[
+					"or",
+					[
+						["Timesheet", "end_date", ">=", start],
+						["Timesheet", "end_date", "is", "not set"],
+					],
+				],
+			],
 			fields=["name", "docstatus", "employee", "company", "start_date", "end_date"],
 			limit_page_length=MAX_BATCH_LINES,
 		)
@@ -328,14 +448,40 @@ def _lines_of(sheets: dict) -> list[dict]:
 # --- Transport boundary ------------------------------------------------------
 
 
-class DepositAnswer:
-	"""The answer a server-side transport hands back for one flow.
+class DepositResponse:
+	"""The raw HTTP answer of the service for one flow, and nothing else.
 
-	``accepted`` must be the boolean ``True`` to count as an accepted response:
-	any other value — a truthy string, a dict, a missing attribute — is read as a
-	refusal, so no look-alike can declare a hire. ``reference`` is the opaque
-	identifier of the flow, non-secret by construction; it is never stored on the
-	declaration and never returned to the browser.
+	``status_code``, ``headers`` and ``body`` are what the socket returned. The
+	class carries **no** ``accepted`` flag and **no** proof, by construction: a
+	transport reports what the service answered, it never decides whether the
+	declaration is true. Only :func:`validate_deposit_answer` reads this object,
+	and only through the confirmed response contract.
+
+	``body`` is kept out of ``__repr__``: a service answer is not a secret, but
+	it is not a log line either.
+	"""
+
+	__slots__ = ("body", "headers", "status_code")
+
+	def __init__(self, status_code=0, headers=None, body=b""):
+		self.status_code = status_code
+		self.headers = dict(headers or {})
+		if isinstance(body, (bytes, bytearray)):
+			self.body = bytes(body)
+		else:
+			self.body = str(body).encode("utf-8")
+
+	def __repr__(self) -> str:
+		return f"<DepositResponse status_code={self.status_code!r} size={len(self.body)}>"
+
+
+class DepositVerdict:
+	"""What a server-side response validator answers for one raw response.
+
+	``accepted`` must be the boolean ``True``: a truthy string, a dict or a
+	missing attribute is read as a refusal, so no look-alike can declare a hire.
+	``reference`` is the opaque, non-secret identifier the contract allows; it
+	stays on the server and never reaches the browser.
 	"""
 
 	__slots__ = ("accepted", "reference")
@@ -345,12 +491,44 @@ class DepositAnswer:
 		self.reference = reference
 
 	def __repr__(self) -> str:
-		return f"<DepositAnswer accepted={self.accepted!r}>"
+		return f"<DepositVerdict accepted={self.accepted!r}>"
 
 
-#: The transport adapter configured for this process, if any. It is set by
-#: server-side code only — an app hook or a test — and never by a request.
+#: The token a :class:`DepositProof` is built from. It never leaves this module,
+#: so no caller can assemble a proof of its own.
+_PROOF_TOKEN = object()
+
+
+class DepositProof:
+	"""The server-side proof that one response was validated and confirmed.
+
+	It is built by :func:`validate_deposit_answer` alone, after the validator
+	accepted the raw response, and it is what makes a declaration ``Déclaré``.
+	An adapter cannot manufacture one: the token is module-private and
+	:func:`_is_deposit_proof` checks its identity.
+	"""
+
+	__slots__ = ("_token", "reference")
+
+	def __init__(self, token, reference=None):
+		self._token = token
+		self.reference = reference
+
+	def __repr__(self) -> str:
+		return "<DepositProof validated=True>"
+
+
+def _is_deposit_proof(proof) -> bool:
+	"""Whether ``proof`` is one this module built, not a look-alike."""
+
+	return isinstance(proof, DepositProof) and proof._token is _PROOF_TOKEN
+
+
+#: The transport adapter and the response validator configured for this
+#: process, if any. Both are set by server-side code only — an app hook or a
+#: test — and never by a request.
 _TRANSPORT = None
+_VALIDATOR = None
 
 
 def set_deposit_transport(transport) -> None:
@@ -358,8 +536,9 @@ def set_deposit_transport(transport) -> None:
 
 	The only way in is code running inside the application: an HTTP parameter
 	cannot reach this function, so a browser cannot decide where a flow is sent
-	nor bypass the gate. A test installs a local adapter here to replay the loop
-	without any network.
+	nor bypass the gate. The adapter answers a :class:`DepositResponse` and
+	nothing more; it cannot declare anything by itself. A test installs a local
+	adapter here to replay the loop without any network.
 	"""
 
 	global _TRANSPORT
@@ -379,6 +558,70 @@ def deposit_transport():
 	return _TRANSPORT
 
 
+def set_deposit_validator(validator) -> None:
+	"""Install the server-side response validator. Not whitelisted either.
+
+	The validator receives ``(response, doc)`` — the raw :class:`DepositResponse`
+	and the declaration it belongs to — and answers a :class:`DepositVerdict`
+	when the answer satisfies the confirmed response contract. It is a second,
+	independent piece: a transport alone never declares anything, and a
+	validator alone has no flow to read.
+	"""
+
+	global _VALIDATOR
+	_VALIDATOR = validator
+
+
+def clear_deposit_validator() -> None:
+	"""Remove the installed validator, putting the process back to the default."""
+
+	global _VALIDATOR
+	_VALIDATOR = None
+
+
+def deposit_validator():
+	"""The validator currently installed, or ``None`` when none is configured."""
+
+	return _VALIDATOR
+
+
+def validate_deposit_answer(response, doc=None):
+	"""Validate a raw response and confirm the declaration. Not whitelisted.
+
+	The **only** caller of
+	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration` outside the
+	controller itself, and a server-side one: nothing here can be reached from a
+	request. It applies the installed validator to the raw response, builds the
+	:class:`DepositProof` from a validated acceptance, and only then asks the
+	controller to store ``Déclaré`` — the save, the line projection and the
+	promotion of the parent sheet are the controller's own workflow.
+
+	Returns the proof it built, or ``None`` when there is nothing to write: no
+	validator installed, a response that is not a :class:`DepositResponse`, or a
+	verdict that is not ``accepted is True``. A ``None`` means **no write**, for
+	every one of those cases.
+	"""
+
+	validator = deposit_validator()
+	if validator is None:
+		return None
+	if not isinstance(response, DepositResponse):
+		return None
+	if doc is None or not getattr(doc, "name", None):
+		_throw("status", _("une déclaration enregistrée est requise"))
+
+	verdict = validator(response, doc)
+	if not isinstance(verdict, DepositVerdict) or verdict.accepted is not True:
+		return None
+
+	proof = DepositProof(_PROOF_TOKEN, verdict.reference)
+	if not _is_deposit_proof(proof):
+		_throw("status", _("la preuve de déclaration côté serveur est invalide"))
+
+	confirm_declaration(doc, DECLARATION_CONFIRMATION)
+	return proof
+
+
 # --- Deposit -----------------------------------------------------------------
 
 
@@ -394,12 +637,16 @@ def deposit_dpae_batch(names) -> dict:
 
 	Every declaration is re-read server-side — its stored status decides whether
 	it is eligible — and the flow is rebuilt from the document, never supplied.
-	Without an adapter every item answers ``transport_required`` and no write
-	happens at all; with one, an accepted answer is the only thing that reaches
-	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`, which stores
-	``Déclaré``, projects the line and promotes the parent sheet when every line
-	is covered. Any failure annuls that one declaration, leaving its previous
-	status, and the remaining items continue.
+	Without an adapter every item answers ``transport_required``; with an adapter
+	but no response validator every item answers ``validation_required`` and not
+	even a flow is built, because an adapter alone can never declare a hire. With
+	both, a raw answer no validator accepts ends as ``refused``. Only a validated
+	acceptance reaches
+	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`, through
+	:func:`validate_deposit_answer` — which stores ``Déclaré``, projects the line
+	and promotes the parent sheet when every line is covered. Any failure annuls
+	that one declaration, leaving its previous status, and the remaining items
+	continue.
 
 	The answer is ``{"results": [...]}``, one ``{"dpae", "outcome", "status"}``
 	per selection — plus a ``reason`` — with no NIR, no password, no token and no
@@ -463,10 +710,10 @@ def _deposit_one(name: str) -> dict:
 	instead of an exception, so the other selected declarations still run.
 	"""
 
-	if not frappe.db.exists("DPAE", name):
-		return _result(name, None, OUTCOME_ERROR, _("la déclaration {0} n'existe pas").format(name))
-
 	try:
+		if not frappe.db.exists("DPAE", name):
+			return _result(name, None, OUTCOME_ERROR, motif("unknown_dpae"))
+
 		doc = frappe.get_doc("DPAE", name)
 		frappe.has_permission("DPAE", "read", doc=doc, throw=True)
 		frappe.has_permission("DPAE", "write", doc=doc, throw=True)
@@ -478,24 +725,47 @@ def _deposit_one(name: str) -> dict:
 				name,
 				status,
 				OUTCOME_SKIPPED,
-				_("statut {0} : seules les déclarations Validé sont déposées").format(status or _("(vide)")),
+				motif("status_not_eligible", status=status or _("(vide)")),
 			)
 
 		transport = deposit_transport()
 		if transport is None:
-			return _result(name, status, OUTCOME_TRANSPORT_REQUIRED, TRANSPORT_REQUIRED_REASON)
+			return _result(name, status, OUTCOME_TRANSPORT_REQUIRED, motif("transport_required"))
 
-		answer = transport.deposit(_test_flow(doc))
-		if getattr(answer, "accepted", None) is not True:
-			return _result(name, status, OUTCOME_REFUSED, _("le transport n'a pas accepté ce flux"))
+		# An adapter on its own is not a proof: without a validator for the
+		# confirmed response contract, no flow is even built.
+		if deposit_validator() is None:
+			return _result(name, status, OUTCOME_VALIDATION_REQUIRED, motif("validator_required"))
 
-		return _result(
-			name,
-			confirm_declaration(doc, DECLARATION_CONFIRMATION),
-			OUTCOME_DEPOSITED,
-		)
+		response = transport.deposit(_test_flow(doc))
+		if not isinstance(response, DepositResponse):
+			return _result(name, status, OUTCOME_REFUSED, motif("answer_invalid"))
+
+		# ``validate_deposit_answer`` is the only path to ``Déclaré``: it applies
+		# the validator, builds the proof and only then confirms. A ``None`` is a
+		# refusal, and nothing was written.
+		proof = validate_deposit_answer(response, doc)
+		if proof is None:
+			return _result(name, status, OUTCOME_REFUSED, motif("answer_refused"))
+
+		return _result(name, doc.status, OUTCOME_DEPOSITED)
 	except Exception as exc:
+		_remember_failure(name, exc)
 		return _result(name, _stored_status(name), OUTCOME_ERROR, _reason(exc))
+
+
+def _remember_failure(name, exc) -> None:
+	"""Keep the class of a refusal on the server, never in the answer.
+
+	The motif returned to the browser comes from :data:`REASONS`; the type name
+	is useful to an operator reading the log and is useless to an attacker, so it
+	goes there. A logging failure is never a reason to abandon the selection.
+	"""
+
+	try:
+		frappe.logger("dpae-bulk").error(f"depot refuse pour {name} : {type(exc).__name__}")
+	except Exception:
+		pass
 
 
 def _stored_status(name):

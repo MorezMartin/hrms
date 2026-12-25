@@ -120,11 +120,33 @@ class BaseAbsenceTest(unittest.TestCase):
 
 	def test_the_base_controller_carries_no_transport_boundary(self):
 		base = BaseSource.source(CONTROLLER_MODULE)
-		for name in ("DepositAnswer", "set_deposit_transport", "deposit_dpae_batch"):
+		for name in (
+			"DepositResponse",
+			"DepositVerdict",
+			"DepositProof",
+			"set_deposit_transport",
+			"set_deposit_validator",
+			"validate_deposit_answer",
+			"deposit_dpae_batch",
+		):
 			with self.subTest(name=name):
 				self.assertNotIn(name, base)
-		self.assertTrue(hasattr(BULK, "set_deposit_transport"))
-		self.assertTrue(hasattr(BULK, "DepositAnswer"))
+		for name in (
+			"set_deposit_transport",
+			"set_deposit_validator",
+			"validate_deposit_answer",
+			"DepositResponse",
+			"DepositVerdict",
+		):
+			with self.subTest(member=name):
+				self.assertTrue(hasattr(BULK, name))
+
+	def test_the_base_reports_no_raw_response_and_no_proof(self):
+		"""The base has no transport at all, so neither shape exists there."""
+
+		base = BaseSource.source(CONTROLLER_MODULE)
+		self.assertNotIn("status_code", base)
+		self.assertNotIn("DepositProof", base)
 
 	def test_the_base_sheet_form_has_no_sheet_wide_button(self):
 		base = BaseSource.source(SHEET_ASSET)
@@ -182,11 +204,25 @@ class BaseBehaviourTest(unittest.TestCase):
 		base = BaseSource.source(CONTROLLER_MODULE)
 		self.assertIn("def confirm_declaration", base)
 		self.assertNotIn("confirm_declaration(doc, DECLARATION_CONFIRMATION)", base)
-		self.assertIn("confirm_declaration(doc, DECLARATION_CONFIRMATION)", source_of(BULK_MODULE))
+		self.assertEqual(
+			source_of(BULK_MODULE).count("confirm_declaration(doc, DECLARATION_CONFIRMATION)"), 1
+		)
+
+	def test_the_confirmation_is_reached_from_one_validation_function_only(self):
+		"""The whitelisted endpoint never confirms: the nesting is the separation."""
+
+		import inspect
+
+		self.assertNotIn("confirm_declaration(", inspect.getsource(BULK.deposit_dpae_batch))
+		self.assertNotIn("confirm_declaration(", inspect.getsource(BULK._deposit_one))
+		self.assertIn(
+			"confirm_declaration(doc, DECLARATION_CONFIRMATION)",
+			inspect.getsource(BULK.validate_deposit_answer),
+		)
 
 
 class RedRunTest(unittest.TestCase):
-	"""The two new suites, replayed against the base tree, must fail."""
+	"""The new suites, replayed against the base tree, must fail there."""
 
 	def scratch_root(self):
 		root = os.environ.get("TMPDIR") or ""
@@ -197,7 +233,9 @@ class RedRunTest(unittest.TestCase):
 			return None
 		return real
 
-	def test_the_new_suite_fails_on_the_base_commit(self):
+	def base_tree(self):
+		"""A copy of the base commit's ``hrms`` tree, under ``TMPDIR``."""
+
 		root = self.scratch_root()
 		if root is None:
 			raise unittest.SkipTest("TMPDIR is unset or under /tmp, where this control must not write")
@@ -224,14 +262,24 @@ class RedRunTest(unittest.TestCase):
 
 		base_tests = os.path.join(sandbox, "hrms", "hr", "doctype", "dpae", "tests")
 		self.assertTrue(os.path.isdir(base_tests), base_tests)
-		for filename in ("dpae_bulk_support.py", "test_dpae_bulk.py", "test_dpae_deposit.py"):
+		for filename in (
+			"dpae_bulk_support.py",
+			"test_dpae_bulk.py",
+			"test_dpae_deposit.py",
+			"test_dpae_bulk_js.py",
+		):
 			shutil.copy(os.path.join(TESTS_DIR, filename), os.path.join(base_tests, filename))
+		# The Node harness travels with the suite: it reads the assets of the tree
+		# it is copied into, so it replays the base commit's own scripts.
+		shutil.copytree(os.path.join(TESTS_DIR, "js"), os.path.join(base_tests, "js"))
+		return base_tests, root
 
+	def run_suite(self, base_tests, root, *modules):
 		environment = dict(os.environ)
 		environment["TMPDIR"] = root
 		environment.pop("PYTHONPATH", None)
 		run = subprocess.run(
-			[sys.executable, "-m", "unittest", "test_dpae_bulk", "test_dpae_deposit"],
+			[sys.executable, "-m", "unittest", *modules],
 			cwd=base_tests,
 			capture_output=True,
 			text=True,
@@ -239,12 +287,36 @@ class RedRunTest(unittest.TestCase):
 			timeout=300,
 			env=environment,
 		)
+		return run, (run.stdout or "") + (run.stderr or "")
 
-		output = (run.stdout or "") + (run.stderr or "")
+	def test_the_new_suites_fail_on_the_base_commit(self):
+		base_tests, root = self.base_tree()
+		run, output = self.run_suite(base_tests, root, "test_dpae_bulk", "test_dpae_deposit")
 		self.assertNotEqual(run.returncode, 0, "the new suites pass on the base commit:\n" + output[-1500:])
 		# The failure is the missing module, not a broken sandbox: the suites fail
 		# exactly where they ask for the code this package adds.
 		self.assertIn("the bulk module is missing", output)
+
+	def test_the_assets_of_the_base_commit_fail_the_executed_controls(self):
+		"""The JS suite runs the base scripts: no bulk button there, so it fails."""
+
+		if shutil.which("node") is None:
+			raise unittest.SkipTest("node is not installed: the executed controls cannot run here")
+
+		base_tests, root = self.base_tree()
+		run, output = self.run_suite(base_tests, root, "test_dpae_bulk_js")
+		self.assertNotEqual(
+			run.returncode, 0, "the executed controls pass on the base commit:\n" + output[-1500:]
+		)
+		# What the base commit cannot do: offer the button the runner triggers.
+		self.assertTrue(
+			(
+				"no sheet button" in output
+				or "the Timesheet form was not registered" in output
+				or "AssertionError" in output
+			),
+			output[-1500:],
+		)
 
 
 if __name__ == "__main__":

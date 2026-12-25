@@ -65,7 +65,7 @@ window.hrms.create_dpae_period = function (start, end, report) {
 		return;
 	}
 	frappe.call({
-		method: "hrms.hr.doctype.dpae.batch.create_dpae_batch",
+		method: "hrms.hr.doctype.dpae.bulk.create_dpae_batch",
 		args: { start_date: start, end_date: end },
 		freeze: true,
 		callback: (r) => {

@@ -140,6 +140,44 @@ class PeriodTest(BulkTestCase):
 		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
 		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["created"]])
 
+	def test_the_period_filter_asks_the_database_for_the_rows_without_end_date(self):
+		"""The one-day window is a SQL branch, not a Python fallback.
+
+		``Timesheet.end_date`` is not required, and the harness now evaluates a
+		filter the way SQL does: ``NULL >= x`` is never true. A query carrying
+		the bare comparison would therefore lose those rows before the fallback
+		could see them, which is exactly the defect this control pins.
+		"""
+
+		self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		filters = next(filters for doctype, filters in self.store.queries if doctype == "Timesheet")
+		self.assertIsInstance(filters, list)
+		groups = [clause for clause in filters if str(clause[0]).lower() == "or"]
+		self.assertEqual(len(groups), 1, filters)
+		branches = groups[0][1]
+		self.assertTrue(
+			any(
+				str(branch[1]) == "end_date" and str(branch[2]) == "is" and branch[3] == "not set"
+				for branch in branches
+			),
+			branches,
+		)
+		self.assertTrue(
+			any(str(branch[1]) == "end_date" and str(branch[2]) == ">=" for branch in branches),
+			branches,
+		)
+
+	def test_an_empty_end_date_is_read_as_missing(self):
+		self.sheet()["end_date"] = ""
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["created"]])
+
+	def test_a_missing_end_date_window_stays_the_start_day_only(self):
+		self.sheet()["start_date"] = "2026-11-01"
+		self.sheet(harness.OTHER_TIMESHEET)["start_date"] = "2027-03-01"
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertEqual(result["created"], [])
+
 	def test_a_sheet_whose_window_ends_before_the_period_is_not_selected(self):
 		self.sheet()["start_date"] = "2026-11-01"
 		self.sheet()["end_date"] = "2026-11-30"
@@ -292,6 +330,68 @@ class DraftOnlyTest(BulkTestCase):
 		self.assertNotIn("Declared", json.dumps(list(self.line().values())))
 
 
+class MotifWhitelistTest(BulkTestCase):
+	"""No motif ever carries the text of an exception, only a whitelisted one."""
+
+	def refuse_with(self, error):
+		real = self.bulk.create_from_timesheet_detail
+
+		def refuse(detail):
+			raise error
+
+		self.bulk.create_from_timesheet_detail = refuse
+		self.addCleanup(setattr, self.bulk, "create_from_timesheet_detail", real)
+		return self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+
+	def test_a_validation_error_quoting_a_nir_and_a_password_is_not_echoed(self):
+		result = self.refuse_with(
+			harness.ValidationError(
+				f"NIR {harness.FICTIVE_NIR} invalide, mot de passe {harness.FICTIVE_PASSWORD}"
+			)
+		)
+		payload = json.dumps(result, ensure_ascii=False)
+		self.assertEqual(len(result["errors"]), 1)
+		self.assertNotIn(harness.FICTIVE_NIR, payload)
+		self.assertNotIn(harness.FICTIVE_PASSWORD, payload)
+		self.assertNotIn("invalide", payload)
+		self.assertEqual(result["errors"][0]["reason"], self.bulk.REASONS["validation_refused"])
+
+	def test_a_known_field_is_quoted_without_the_message(self):
+		result = self.refuse_with(
+			harness.ValidationError("Champ « siret » : établissement inexistant, NIR " + harness.FICTIVE_NIR)
+		)
+		reason = result["errors"][0]["reason"]
+		self.assertEqual(reason, self.bulk.motif("validation_refused_field", field="siret"))
+		self.assertIn("siret", reason)
+		self.assertNotIn("établissement inexistant", reason)
+		self.assertNotIn(harness.FICTIVE_NIR, reason)
+
+	def test_a_field_outside_the_whitelist_is_dropped(self):
+		result = self.refuse_with(
+			harness.ValidationError(
+				f"Champ « nir_{harness.FICTIVE_NIR} » : {harness.FICTIVE_PASSWORD} refusé"
+			)
+		)
+		reason = result["errors"][0]["reason"]
+		self.assertEqual(reason, self.bulk.REASONS["validation_refused"])
+		self.assertNotIn(harness.FICTIVE_NIR, reason)
+
+	def test_a_foreign_exception_is_reduced_to_its_whitelisted_motif(self):
+		result = self.refuse_with(RuntimeError(f"secret {harness.FICTIVE_PASSWORD}"))
+		reason = result["errors"][0]["reason"]
+		self.assertEqual(reason, self.bulk.REASONS["operation_refused"])
+		self.assertNotIn(harness.FICTIVE_PASSWORD, reason)
+
+	def test_the_whitelist_is_the_only_source_of_a_motif(self):
+		self.assertEqual(
+			self.bulk.motif("duplicate", dpae="DPAE-2026-00001"), "DPAE-2026-00001 couvre déjà cette ligne"
+		)
+		for code, text in self.bulk.REASONS.items():
+			with self.subTest(code=code):
+				self.assertIsInstance(text, str)
+				self.assertTrue(text.strip())
+
+
 class BoundedResultTest(BulkTestCase):
 	"""The answer is exactly three bounded lists, with no secret in them."""
 
@@ -350,8 +450,10 @@ class TimesheetFormAssetTest(BulkTestCase):
 	def test_the_sheet_button_calls_the_batch_endpoint(self):
 		source = self.asset(FORM_ASSET)
 		self.assertIn("Créer les DPAE de la feuille", source)
-		self.assertIn("hrms.hr.doctype.dpae.batch.create_dpae_batch", source)
+		self.assertIn("hrms.hr.doctype.dpae.bulk.create_dpae_batch", source)
 		self.assertIn("args: { timesheet: frm.doc.name }", source)
+		# The module is ``bulk.py``: a call to ``dpae.batch`` reaches nothing.
+		self.assertNotIn("dpae.batch.", source)
 
 	def test_the_sheet_button_stays_behind_the_hr_gate(self):
 		source = self.asset(FORM_ASSET)
@@ -387,6 +489,8 @@ class ReportAssetTest(BulkTestCase):
 		source = self.asset(REPORT_ASSET)
 		self.assertIn("report.get_values()", source)
 		self.assertIn("args: { start_date: start, end_date: end }", source)
+		self.assertIn("hrms.hr.doctype.dpae.bulk.create_dpae_batch", source)
+		self.assertNotIn("dpae.batch.", source)
 
 	def test_the_report_states_which_dates_the_period_covers(self):
 		self.assertIn("dates des feuilles de temps", self.asset(REPORT_ASSET))

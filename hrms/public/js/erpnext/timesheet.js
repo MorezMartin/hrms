@@ -83,7 +83,7 @@ function create_dpae_sheet_batch(frm) {
 	// The whole sheet, in one server call: the endpoint selects its own eligible
 	// lines, skips the ones already covered and answers one motif per refusal.
 	frappe.call({
-		method: "hrms.hr.doctype.dpae.batch.create_dpae_batch",
+		method: "hrms.hr.doctype.dpae.bulk.create_dpae_batch",
 		args: { timesheet: frm.doc.name },
 		freeze: true,
 		callback: (r) => {

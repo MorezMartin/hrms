@@ -58,6 +58,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import types
 
@@ -213,25 +214,178 @@ def _is_masked(value) -> bool:
 class FakeDB:
 	"""The ``frappe.db`` surface the controllers are allowed to use."""
 
+	#: The operators :meth:`_match_field` evaluates. A filter carrying any other
+	#: operator raises instead of matching: a double more permissive than the
+	#: database would let a query the server would refuse pass here.
+	OPERATORS = frozenset(
+		{
+			"=",
+			"==",
+			"!=",
+			"<>",
+			"<",
+			"<=",
+			">",
+			">=",
+			"in",
+			"not in",
+			"is",
+			"is not",
+			"like",
+			"not like",
+			"between",
+		}
+	)
+
 	def __init__(self, store):
 		self.store = store
 
 	def _matches(self, row, filters) -> bool:
-		for field, expected in (filters or {}).items():
-			actual = row.get(field)
-			if isinstance(expected, (tuple, list)):
-				operator, wanted = expected
-				if operator == "!=" and actual == wanted:
-					return False
-				if operator == "=" and actual != wanted:
-					return False
-				if operator == "in" and actual not in wanted:
-					return False
-				if operator == "not in" and actual in wanted:
-					return False
-			elif actual != expected:
+		"""Evaluate the filter shapes Frappe accepts against one stored row.
+
+		``frappe.get_all`` accepts a mapping of field → value, a list of clauses
+		``[field, operator, value]`` or ``[doctype, field, operator, value]`` and
+		the groups ``["or", [...]]`` / ``["and", [...]]``. The double evaluates
+		them with the semantics of the database, and one in particular: a
+		comparison against a missing column is **never** true, exactly as
+		``NULL >= x`` is never true in SQL. A period filter that forgot its
+		``is not set`` branch therefore loses those rows here too, instead of
+		being rescued by a Python fallback the database would never have reached.
+		"""
+
+		if not filters:
+			return True
+		if isinstance(filters, dict):
+			return self._match_mapping(row, filters)
+		if isinstance(filters, str):
+			return str(row.get("name")) == filters.strip()
+		for clause in filters:
+			if not self._match_clause(row, clause):
 				return False
 		return True
+
+	def _match_mapping(self, row, filters) -> bool:
+		for field, expected in filters.items():
+			if (
+				isinstance(expected, (tuple, list))
+				and expected
+				and isinstance(expected[0], str)
+				and expected[0].strip().lower() in self.OPERATORS
+			):
+				if not self._match_field(row, field, expected[0].strip().lower(), expected[1]):
+					return False
+			elif not self._match_field(row, field, "=", expected):
+				return False
+		return True
+
+	def _match_clause(self, row, clause) -> bool:
+		if isinstance(clause, dict):
+			return self._match_mapping(row, clause)
+		if not isinstance(clause, (list, tuple)) or not clause:
+			raise TypeError(f"unsupported filter clause: {clause!r}")
+
+		head = str(clause[0]).strip().lower()
+		if head in ("or", "and"):
+			if len(clause) < 2 or not isinstance(clause[1], (list, tuple)):
+				raise TypeError(f"empty {head} group: {clause!r}")
+			results = [self._match_clause(row, sub) for sub in clause[1]]
+			return any(results) if head == "or" else all(results)
+
+		if len(clause) >= 4:
+			operator, value = clause[2], clause[3]
+			field = clause[1]
+		elif len(clause) == 3:
+			field, operator, value = clause
+		elif len(clause) == 2:
+			field, operator, value = clause[0], "=", clause[1]
+		else:
+			raise TypeError(f"unsupported filter clause: {clause!r}")
+		return self._match_field(row, str(field), str(operator).strip().lower(), value)
+
+	def _match_field(self, row, field, operator, value) -> bool:
+		actual = row.get(field)
+
+		if operator in ("is", "is not"):
+			wanted = str(value).strip().lower()
+			if wanted == "set":
+				answer = actual not in (None, "")
+			elif wanted == "not set":
+				answer = actual in (None, "")
+			else:
+				raise ValueError(f"unsupported is filter: {value!r}")
+			return answer if operator == "is" else not answer
+
+		if operator == "in":
+			return actual in (value or [])
+		if operator == "not in":
+			return actual not in (value or [])
+		if operator in ("like", "not like"):
+			answer = self._like(actual, value)
+			return answer if operator == "like" else not answer
+		if operator == "between":
+			low, high = value
+			return (
+				actual is not None
+				and self._compare(actual, low) >= 0
+				and self._compare(actual, high) <= 0
+			)
+		if operator in ("<", "<=", ">", ">="):
+			if actual in (None, ""):
+				# SQL NULL: a comparison against a missing value is never true.
+				return False
+			order = self._compare(actual, value)
+			return {
+				"<": order < 0,
+				"<=": order <= 0,
+				">": order > 0,
+				">=": order >= 0,
+			}[operator]
+
+		if operator in ("=", "=="):
+			return actual == value
+		if operator in ("!=", "<>"):
+			return actual != value
+		raise ValueError(f"unsupported filter operator: {operator!r}")
+
+	@staticmethod
+	def _coerce(value):
+		"""Read an ISO date text as a date, so bounds order like a date column."""
+
+		if isinstance(value, (datetime.date, datetime.datetime)):
+			return value
+		if isinstance(value, str):
+			text = value.strip()
+			if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+				try:
+					return datetime.date.fromisoformat(text[:10])
+				except ValueError:
+					return text
+		return value
+
+	@classmethod
+	def _compare(cls, left, right) -> int:
+		a, b = cls._coerce(left), cls._coerce(right)
+		if isinstance(a, datetime.date) != isinstance(b, datetime.date):
+			# One side is a date, the other is not: compare their ISO text.
+			a, b = str(a), str(b)
+		if a == b:
+			return 0
+		return 1 if a > b else -1
+
+	def _like(self, actual, pattern) -> bool:
+		"""``LIKE`` with ``%`` and ``_`` wildcards, case-insensitive as in MySQL."""
+
+		if actual in (None, ""):
+			return False
+		regex = []
+		for char in str(pattern):
+			if char == "%":
+				regex.append(".*")
+			elif char == "_":
+				regex.append(".")
+			else:
+				regex.append(re.escape(char))
+		return re.fullmatch("".join(regex), str(actual), re.IGNORECASE | re.DOTALL) is not None
 
 	def _rows(self, doctype):
 		return self.store.tables.get(doctype, {})
@@ -266,6 +420,9 @@ class FakeDB:
 		return None
 
 	def get_all(self, doctype, filters=None, fields=None, **kwargs):
+		#: What the controller asked for, kept so a test can prove the shape of
+		#: the query — a ``NULL`` branch really sent, not a Python fallback.
+		self.store.queries.append((doctype, filters))
 		rows = [row for row in self._rows(doctype).values() if self._matches(row, filters or {})]
 		limit = kwargs.get("limit_page_length")
 		if limit:
@@ -422,6 +579,8 @@ class Store:
 		self.rollbacks = []
 		#: Savepoint names released, in order: a success must release its own.
 		self.released_savepoints = []
+		#: ``(doctype, filters)`` of every ``get_all`` call, in order.
+		self.queries = []
 		self.db = FakeDB(self)
 
 	def meta_for(self, doctype) -> dict:
@@ -563,6 +722,7 @@ class Store:
 		self.savepoints.clear()
 		self.rollbacks.clear()
 		self.released_savepoints.clear()
+		self.queries.clear()
 
 	# -- frappe entry points -------------------------------------------------
 	def create_custom_fields(self, fields, ignore_validate=False, **kwargs):
