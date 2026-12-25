@@ -551,6 +551,40 @@ class TestCompressedResponses(ClientTestCase):
 		with self.assertRaises(dpae.DpaeResponseError):
 			client.list_returns_by_declarant("20260105123000")
 
+	def test_a_truncated_gzip_answer_is_refused_at_every_cut(self):
+		"""A stream cut before its final block yields bytes without raising.
+
+		``zlib`` reports the cut through ``decompressor.eof``, so the guard has to
+		assert that flag: without it the caller receives a partial document. A cut
+		of one or five bytes can still inflate the whole payload here, which is
+		exactly why the flag — not the output length — is the criterion.
+		"""
+
+		payload = gzip.compress(self.DOCUMENT, mtime=0)
+		self.assertGreater(len(payload), 10)
+		for cut in (1, 5, 10):
+			with self.subTest(cut=cut):
+				client = self.authenticated_client()
+				self.server.queue(200, payload[:-cut], {"Content-Encoding": "gzip"})
+				with self.assertRaises(dpae.DpaeResponseError) as raised:
+					client.list_returns_by_declarant("20260105123000")
+				self.assertIn("truncated", str(raised.exception))
+
+	def test_a_truncated_gzip_deposit_answer_is_refused_too(self):
+		payload = gzip.compress(b"<accuse>ok</accuse>", mtime=0)
+		client = self.authenticated_client()
+		self.server.queue(200, payload[:-5], {"Content-Encoding": "gzip"})
+		with self.assertRaises(dpae.DpaeResponseError):
+			client.deposit(support.build_flow())
+
+	def test_an_empty_gzip_answer_is_refused_as_truncated(self):
+		# A body announced as gzip but carrying no complete member is not a
+		# document either: it is refused rather than returned empty.
+		client = self.authenticated_client()
+		self.server.queue(200, b"", {"Content-Encoding": "gzip"})
+		with self.assertRaises(dpae.DpaeResponseError):
+			client.list_returns_by_declarant("20260105123000")
+
 	def test_an_unknown_content_encoding_is_refused(self):
 		client = self.authenticated_client()
 		self.server.queue(200, b"<retours/>", {"Content-Encoding": "deflate"})

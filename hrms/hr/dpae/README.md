@@ -12,7 +12,7 @@ une base Frappe.
 | Guide `NAT/5492`, octobre 2021, « L'API DPAE — Guide d'implémentation » | `POST /deposer-dsn/1.0/`, corps gzip, `Content-Type: text/plain`, table d'adressage des services, exemple officiel `FR_DUE_Upload`, rétention des retours (13 mois en consultation, 3 mois au téléchargement), port `8443` des concentrateurs |
 | FAQ `NAT/5493`, « API DPAE » | `service=25` (déclarant direct ou tiers déclarant), `service=98` (concentrateur) ; indicateur de test `1` en XML, `120` en réel ; `C_VERSION=TST` en TXT ; pas de sandbox DPAE distincte — le test se fait sur le service de production en mode test |
 | Swagger « DPAE v1.0.0 » | authentification XML avec `siret`, `nom`, `prenom`, `motdepasse`, `service`, `Content-Type: application/xml` ; jeton ensuite porté par `Authorization: DPAELogin jeton=...` ; bornes des identifiants (`siret` 14, `nom` 1–64, `prenom` 1–39, `motdepasse` 8–30) ; dépôt unitaire (un salarié par flux) ; ressources de retours `lister-retours-declarant`, `lister-retours-flux`, `telecharger-retour` ; dates de chemin `yyyyMMddHHmmss` (14 chiffres, 24 h) ; `idFlux` 1–50 caractères, `idRetour` 1–10 |
-| `NAT/5491` | règles de déclaration : NIR de 13 ou 15 caractères avec les cas `2A`/`2B` et cohérence sexe/année/mois avec l'identité déclarée, département de naissance obligatoire, types de contrat **`1` = CDD, `2` = CDI, `3` = CTT**, date d'embauche à ±1 an de la déclaration (une date passée dans cette fenêtre est admise), service de santé référencé ou `MT01`/`MT999`, obligatoire sauf CTT |
+| `NAT/5491` | règles de déclaration : NIR de 13 ou 15 caractères avec les cas `2A`/`2B` et cohérence sexe/année/mois avec l'identité déclarée, département de naissance obligatoire, types de contrat **`1` = CDD, `2` = CDI, `3` = CTT**, date d'embauche à ±1 an de la déclaration (une date passée dans cette fenêtre est admise), service de santé référencé ou `MT01`/`MT999`, obligatoire sauf CTT ; **bornes de champs** : téléphone facultatif mais 10 chiffres s'il est renseigné, code postal à 5 chiffres différent de `00000`, nom/prénom/commune de naissance/adresse et commune employeur de 32 caractères maximum, code URSSAF de 1 à 3 chiffres, code NAF/APE de 4 ou 5 caractères, et `end_date` qui ne peut pas précéder `start_date` |
 | INSEE, `https://xml.insee.fr/schema/nir.html` | clé du NIR : `clé = 97 − (NIR modulo 97)`, avec `2A` lu `19` et `2B` lu `18` avant le modulo |
 
 **État de vérification des sources.** Les hôtes `*.urssaf.fr` sont injoignables
@@ -26,7 +26,7 @@ ne l'a pas été :
 | indicateur de test `1` en XML, `120` en réel, sur le service de production (pas de sandbox) | **recoupé** dans la FAQ `NAT/5493` |
 | `https://mon.urssaf.fr/authentifier_dpae`, `/deposer-dsn/1.0/`, `/lister-retours-flux/1.0/{idFlux}`, `/telecharger-retour/1.0/{idFlux}/{idRetour}` | **recoupés** dans la FAQ `NAT/5493` et la table d'adressage `NAT/5492` |
 | `/lister-retours-declarant/1.0/…`, format de date `yyyyMMddHHmmss`, longueurs d'identifiants, `Content-Type: application/xml`, racine `identifiants`, jeton `DPAELogin jeton=…` | **non relus** : Swagger `DPAE v1.0.0` inaccessible — repris du contrat de gate |
-| types `1=CDD` `2=CDI` `3=CTT`, fenêtre ±1 an, `MT01`/`MT999` | **non relus** : `NAT/5491` inaccessible et absent de la FAQ — repris du contrat de gate |
+| types `1=CDD` `2=CDI` `3=CTT`, fenêtre ±1 an, `MT01`/`MT999`, bornes de champs (téléphone, code postal, longueurs, ordre des dates) | **recoupé sur cette URL officielle** : `NAT/5491`, `https://cedito-medias.urssaf.fr/medias/PortailAPI/files/documentationAPIs/DPAE/5491-API-DPAE-Fonctionnement-2021.pdf` |
 | clé NIR `97 − (NIR modulo 97)` et substitution `2A→19`, `2B→18` | **recoupée** sur la fiche publique INSEE |
 
 Les points marqués « non relus » restent donc « à confirmer » avec le compte
@@ -41,7 +41,7 @@ abonné avant tout dépôt réel, comme indiqué plus bas et dans le code.
 | `validation.py` | `validate_dues()` et `compute_nir_key()` : liste des `ValidationIssue` (champ + message), règles `NAT/5491` et clé INSEE incluses |
 | `xml_builder.py` | `build_dpae_xml()` : document `ISO-8859-1`, mode test par défaut ; `read_test_indicator()` : lecture fail-closed de l'indicateur d'un flux existant |
 | `config.py` | `DpaeConfig` : identifiants bornés, quatre URLs et ressources configurables, port concentrateur, racine d'authentification configurable, borne de taille des réponses |
-| `client.py` | `DpaeClient` : `authenticate()`, `deposit()`, `list_returns_by_declarant()`, `list_returns_by_flux()`, `download_return()` — sans redirection suivie, réponses gzip décodées sous borne |
+| `client.py` | `DpaeClient` : `authenticate()`, `deposit()`, `list_returns_by_declarant()`, `list_returns_by_flux()`, `download_return()` — sans redirection suivie, réponses gzip décodées sous borne et trames tronquées refusées |
 | `tests/` | suite hors ligne, serveur HTTP loopback réel, contrôles rouges |
 
 Aucun module n'importe `frappe` et aucun appel réseau n'a lieu à l'import ni à la
@@ -74,7 +74,11 @@ Deux garde-fous HTTP sont toujours actifs :
   dépôt ne peut pas rejouer le flux vers la cible du `Location` ;
 - **une réponse gzip est décompressée sous borne** (`max_response_bytes`, 8 Mio
   par défaut) : le corps reçu puis son contenu gonflé sont bornés, une bombe zip
-  lève `DpaeResponseError` au lieu d'être matérialisée en mémoire.
+  lève `DpaeResponseError` au lieu d'être matérialisée en mémoire ;
+- **une réponse gzip tronquée est refusée** : `zlib` ne lève pas d'exception sur
+  une trame coupée, il rend les octets qu'il a pu gonfler. Le client exige donc
+  `decompressor.eof` après `flush()` et lève `DpaeResponseError` sinon — une
+  coupure de 1, 5 ou 10 octets ne renvoie jamais un document partiel.
 
 Chaque requête annonce `Accept-Encoding: gzip` : `urllib` ajoute sinon
 `Accept-Encoding: identity`, ce qui interdirait les réponses gzip documentées par
@@ -225,7 +229,7 @@ donc refusé au lieu d'être supposé « test ».
 | `auth_root_element` | `identifiants` | racine XML de l'authentification — **hypothèse à confirmer** avec le compte abonné ; `Authentication` n'est délibérément pas conservé |
 | `concentrator_port` | `None` | port appliqué au dépôt, à la consultation et au téléchargement — **jamais** à l'authentification. `None` vaut « `8443` si `service=98`, aucun port sinon » ; une valeur explicite (`443`, `8443`, …) remplace ce défaut |
 | `timeout` | `30.0` | délai HTTP en secondes |
-| `max_response_bytes` | `8388608` (8 Mio) | borne du corps reçu **et** de son contenu gonflé après gzip |
+| `max_response_bytes` | `8388608` (8 Mio) | borne du corps reçu **et** de son contenu gonflé après gzip ; une trame gzip tronquée est refusée |
 | `allow_real_deposit` | `False` | autorise un dépôt portant l'indicateur `120` |
 
 Les bornes d'identifiants sont celles du Swagger : un `nom` de 65 caractères, un
@@ -246,24 +250,24 @@ allow_multiple_employees=False)` couvre l'exemple officiel et les règles
 | Champ | Règle |
 | --- | --- |
 | `employer.siret` | présent, 14 chiffres |
-| `employer.ape_code` | présent, 4 chiffres puis une lettre majuscule |
-| `employer.urssaf_code` | présent, 3 chiffres |
-| `employer.street_designation`, `employer.town` | présents |
-| `employer.postal_code` | présent, 5 chiffres |
-| `employer.phone_number` | facultatif, encodable en `ISO-8859-1` |
-| `employee.surname`, `employee.christian_name` | présents, sans espace de bord |
+| `employer.ape_code` | présent, **4 ou 5 caractères** — la largeur seule est sourcée, aucune regex plus restrictive (majuscule, chiffres) n'est inventée |
+| `employer.urssaf_code` | présent, **1 à 3 chiffres** |
+| `employer.street_designation`, `employer.town` | présents, **32 caractères maximum** |
+| `employer.postal_code` | présent, **5 chiffres** et **différent de `00000`** |
+| `employer.phone_number` | facultatif ; **exactement 10 chiffres** s'il est renseigné |
+| `employee.surname`, `employee.christian_name` | présents, sans espace de bord, **32 caractères maximum** |
 | `employee.sex_code` | `1` ou `2` |
 | `employee.nir` | présent, **13 caractères ou 15** avec la clé ; structure INSEE : sexe (1/2), année, mois, **lieu de naissance (5 caractères)**, ordre (3) — département sur deux chiffres puis commune sur trois en métropole, `2A`/`2B` pour la Corse, **département sur trois chiffres puis commune sur deux dans les DOM** (`971`), `99` puis code pays à l'étranger ; **le sexe, l'année et le mois doivent concorder avec `sex_code` et `birth_date`**, le mois doit être 01–12, et le **département du NIR doit désigner exactement le même département que `birth_department_code`** |
 | `employee.nir_key` | requise si le NIR fait 13 caractères ; **recalculée selon INSEE** et comparée à la valeur fournie (voir ci-dessous) |
 | `employee.birth_date` | date `YYYY-MM-DD` réelle |
-| `employee.birth_town` | présent |
-| `employee.birth_department_code` | **obligatoire** ; `75`, `2A`, `971` ; comparé **exactement** au département du NIR (un NIR `971` ne vaut pas `97`) |
+| `employee.birth_town` | présent, **32 caractères maximum** |
+| `employee.birth_department_code` | **obligatoire** ; `75`, `2A`, `971` ; comparé **exactement** au département du NIR (un NIR `971` ne vaut pas `97`) ; seule exception, la Corse historique `20` ↔ `2A`/`2B`, symétrique |
 | `contract.start_date` | date `YYYY-MM-DD` réelle, dans la fenêtre **±1 an** autour de `declared_on` |
 | `contract.start_time` | `HH:MM` ou `HH:MM:SS`, valeurs dans les bornes |
 | `contract.contract_type` | **`1` (CDD), `2` (CDI) ou `3` (CTT)** |
 | `contract.nature_code` | présent, sans espace (valeur de `FR_Contract.Nature.Code`) |
 | `contract.health_service_code` | présent : code référencé (chiffres) ou `MT01`/`MT999` ; **facultatif pour un CTT (`contract_type = 3`)** |
-| `contract.end_date` | facultatif ; date `YYYY-MM-DD` si fournie |
+| `contract.end_date` | facultatif ; date `YYYY-MM-DD` si fournie, et **postérieure ou égale à `start_date`** dès que les deux dates sont valides |
 | `employee_groups` | **un seul salarié par flux** par défaut (dépôt unitaire) |
 
 ### Clé NIR (INSEE)
@@ -283,8 +287,10 @@ Le département est lu selon la structure INSEE puis comparé **exactement** à
 `birth_department_code` :
 
 - en métropole, deux chiffres de département puis trois de commune (`75` ↔ `75`) ;
-- en Corse, `2A`/`2B` désignent la même lettre, et le code historique `20` reste
-  toléré en face d'un NIR `2A`/`2B` (recodage d'avant 1976) ;
+- en Corse, `2A`/`2B` désignent la même lettre, et le code historique `20`
+  (recodage d'avant 1976) est toléré **symétriquement** : `20` en face de
+  `2A`/`2B`, et `2A`/`2B` en face de `20`. En revanche `2A` et `2B` restent deux
+  départements distincts et ne se valent jamais ;
 - dans les DOM, **trois chiffres de département puis deux de commune** : la forme
   valide pour un département déclaré `971` est `1700197150000` (département
   `971`, commune `50`, ordre `000`), pas `1700197500000`, qui se lit département
@@ -366,7 +372,14 @@ un concentrateur**, **identifiants hors bornes Swagger acceptés**, **redirectio
 suivie sur un dépôt**, **réponse gzip non décodée et non bornée**, **département
 DOM comparé au préfixe `97` au lieu du département à trois chiffres**,
 **`Accept-Encoding: identity` imposé par `urllib`**, **limites `NAT/5491` non
-sourcées dans la documentation**.
+sourcées dans la documentation**, **téléphone non contrôlé, code postal `00000`
+accepté, textes non bornés à 32 caractères, NAF/APE figé sur « 4 chiffres + une
+majuscule », code URSSAF figé sur trois chiffres, `end_date` antérieure à
+`start_date` acceptée**, **tolérance corse `20` → `2A`/`2B` à sens unique**,
+**trame gzip tronquée rendue comme document partiel**.
+
+Ces contrôles se rejouent contre la livraison précédente (`6b95daeb`) : les
+contrôles ajoutés pour ce delta y échouent, et passent sur la version courante.
 
 ## Limites et points à confirmer
 

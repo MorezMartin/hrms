@@ -22,7 +22,9 @@ Two HTTP guards are always on: a redirection is never followed (a 3xx answer is
 kept as a :class:`~hrms.hr.dpae.errors.DpaeHttpError`, so a 307 on a deposit can
 never re-send the flow elsewhere), and a gzip answer is inflated only within
 ``DpaeConfig.max_response_bytes``, so a zip bomb is refused rather than expanded
-in memory.
+in memory. A compressed stream cut before its final block
+(``decompressor.eof`` false) is refused too, so a partial document never reaches
+the caller.
 
 Nothing is sent at import or at construction time: the network is only reached
 when an explicit call is made. The password and the token are never logged, never
@@ -196,10 +198,14 @@ class DpaeClient:
 		"""Inflate a ``Content-Encoding: gzip`` body within the configured bound.
 
 		Returns ``None`` when the answer is not compressed. A body that claims
-		gzip but does not decode, or that inflates past
-		``DpaeConfig.max_response_bytes``, raises
+		gzip but does not decode, that inflates past
+		``DpaeConfig.max_response_bytes``, or that ends before the end of the
+		compressed stream raises
 		:class:`~hrms.hr.dpae.errors.DpaeResponseError`: a returned payload is
-		never a truncated or half-inflated document.
+		never a truncated or half-inflated document. ``zlib`` reports a cut
+		stream through ``decompressor.eof`` — not through an exception — and
+		still yields the bytes it managed to inflate, so the end-of-stream flag
+		is asserted after the flush.
 		"""
 
 		encoding = (headers.get("content-encoding") or "").strip().lower()
@@ -235,6 +241,11 @@ class DpaeClient:
 				"(DpaeConfig.max_response_bytes)"
 			)
 		chunks.append(piece)
+		if not decompressor.eof:
+			raise DpaeResponseError(
+				"truncated gzip response: the compressed stream ends before its final block, "
+				"so the document is incomplete and is refused rather than returned in part"
+			)
 		return b"".join(chunks)
 
 	def _request(self, url: str, *, headers: dict, method: str = "POST", data: bytes | None = None):

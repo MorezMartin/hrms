@@ -18,8 +18,12 @@ Sources:
 * ``NAT/5491`` as relayed by the amended contract — NIR of 13 or 15 characters
   including the ``2A``/``2B`` cases with the sex/month/year controls, mandatory
   birth department, contract types ``1=CDD``, ``2=CDI``, ``3=CTT``, a hire date
-  inside plus or minus one year of the declaration, and a mandatory occupational
-  health service (referenced code or ``MT01``/``MT999``) except for a CTT;
+  inside plus or minus one year of the declaration, a mandatory occupational
+  health service (referenced code or ``MT01``/``MT999``) except for a CTT, and
+  the field-width bounds: telephone optional but ten digits, postal code of five
+  digits other than ``00000``, identity and address texts of 32 characters at
+  most, URSSAF code of one to three digits, APE/NAF code of four or five
+  characters, and an end date that cannot precede the start date;
 * INSEE, ``https://xml.insee.fr/schema/nir.html`` — the NIR key
   (``97 - NIR modulo 97``, ``2A``/``2B`` read as ``19``/``18``);
 * Swagger ``DPAE v1.0.0`` bounds of the five authentication fields and the size
@@ -202,6 +206,23 @@ HIRE_WINDOW_YEARS = 1
 #: Occupational health service: a referenced code, or one of the two generic
 #: markers ``MT01``/``MT999`` (``NAT/5491``). Mandatory except for a CTT.
 HEALTH_SERVICE_SPECIAL_CODES = ("MT01", "MT999")
+
+#: Field-length bounds relayed by ``NAT/5491``:
+#:
+#: * the telephone number is optional but carries exactly ten digits when it is
+#:   supplied;
+#: * the postal code is five digits and ``00000`` is not an address;
+#: * surname, first name, birth town, employer street and employer town stop at
+#:   32 characters;
+#: * the APE/NAF code is four or five characters and the URSSAF code one to
+#:   three digits — the source states those widths only, so no narrower pattern
+#:   is invented here.
+PHONE_NUMBER_LENGTH = 10
+POSTAL_CODE_LENGTH = 5
+POSTAL_CODE_FORBIDDEN = "00000"
+MAX_TEXT_FIELD_LENGTH = 32
+APE_CODE_LENGTHS = (4, 5)
+URSSAF_CODE_MAX_LENGTH = 3
 
 #: The Swagger describes a *unit* deposit: one employee per flow. Multi-hire
 #: stays disabled until it is contractually validated.

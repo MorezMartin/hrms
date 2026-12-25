@@ -17,8 +17,14 @@ Two layers:
   is never matched against the ``97`` prefix; mandatory birth
   department; contract types ``1=CDD``, ``2=CDI``, ``3=CTT``; hire date inside
   plus or minus one year of the declaration (a past date inside that window is
-  accepted); and an occupational health service — referenced code or
-  ``MT01``/``MT999`` — mandatory except for a CTT.
+  accepted); an occupational health service — referenced code or
+  ``MT01``/``MT999`` — mandatory except for a CTT; and the field widths of the
+  same notice: telephone optional but ten digits, postal code of five digits
+  other than ``00000``, surname/first name/birth town/employer street/employer
+  town of 32 characters at most, URSSAF code of one to three digits, APE/NAF
+  code of four or five characters checked on its length alone, and an end date
+  that cannot precede the start date. The historic Corsican code ``20`` faces
+  ``2A``/``2B`` symmetrically.
 
 Nothing is repaired, defaulted or invented: every rejection names the offending
 field, and validation is a pure function of the payload plus the reference date
@@ -32,6 +38,7 @@ import datetime
 import re
 
 from .constants import (
+	APE_CODE_LENGTHS,
 	CONTRACT_TYPE_CTT,
 	CONTRACT_TYPE_LABELS,
 	CONTRACT_TYPES,
@@ -40,18 +47,27 @@ from .constants import (
 	HEALTH_SERVICE_SPECIAL_CODES,
 	HIRE_WINDOW_YEARS,
 	MAX_EMPLOYEES_PER_FLOW,
+	MAX_TEXT_FIELD_LENGTH,
 	NIR_CORSICA_DIGITS,
 	NIR_KEY_MODULUS,
 	NIR_LENGTHS,
 	OVERSEAS_DEPARTMENT_PREFIXES,
+	PHONE_NUMBER_LENGTH,
+	POSTAL_CODE_FORBIDDEN,
+	POSTAL_CODE_LENGTH,
+	URSSAF_CODE_MAX_LENGTH,
 )
 from .errors import DpaeConfigError, ValidationIssue
 from .models import DpaeDues, EmployeeGroup
 
 SIRET_RE = re.compile(r"^\d{14}$")
-APE_RE = re.compile(r"^\d{4}[A-Z]$")
-URSSAF_CODE_RE = re.compile(r"^\d{3}$")
-POSTAL_CODE_RE = re.compile(r"^\d{5}$")
+
+#: Only the widths relayed by ``NAT/5491`` are pinned here. The APE/NAF code is
+#: checked on its length alone, so no pattern narrower than the source can
+#: refuse a code the reference accepts.
+URSSAF_CODE_RE = re.compile(rf"^\d{{1,{URSSAF_CODE_MAX_LENGTH}}}$")
+POSTAL_CODE_RE = re.compile(rf"^\d{{{POSTAL_CODE_LENGTH}}}$")
+PHONE_RE = re.compile(rf"^\d{{{PHONE_NUMBER_LENGTH}}}$")
 
 #: With the 2-character key appended a NIR is 15 characters (``NAT/5491``).
 #: The 13-character base itself is read by :func:`parse_nir_base`, because the
@@ -118,6 +134,38 @@ def _check_pattern(
 		_add(issues, field, f"invalid {field.rsplit('.', 1)[-1]} (expected {expected})")
 		return False
 	return True
+
+
+def _check_length(issues: list[ValidationIssue], field: str, value, lengths: tuple, expected: str) -> bool:
+	"""Add an issue when ``value`` is present and its length is not in ``lengths``.
+
+	Only the width stated by ``NAT/5491`` is applied: a code whose length is
+	allowed is *not* narrowed further by an invented character pattern.
+	"""
+
+	if _blank(value):
+		return True
+	if len(str(value)) not in lengths:
+		_add(issues, field, f"invalid {field.rsplit('.', 1)[-1]} (expected {expected})")
+		return False
+	return True
+
+
+def _check_max_length(
+	issues: list[ValidationIssue], field: str, value, limit: int = MAX_TEXT_FIELD_LENGTH
+) -> None:
+	"""Add an issue when ``value`` is longer than the ``NAT/5491`` bound."""
+
+	if _blank(value):
+		return
+	length = len(str(value))
+	if length > limit:
+		_add(
+			issues,
+			field,
+			f"{field.rsplit('.', 1)[-1]} is {length} characters long "
+			f"(maximum {limit} per NAT/5491)",
+		)
 
 
 def _check_date(issues: list[ValidationIssue], field: str, value, required: bool) -> datetime.date | None:
@@ -254,15 +302,21 @@ def departments_agree(nir_department: str, declared_department: str) -> bool:
 	:func:`parse_nir_base`: an overseas NIR carries the three-digit department
 	(``971``) and is never matched against its two-digit prefix. The only
 	tolerance is Corsica, where ``2A``/``2B`` match the same letters and the
-	historic ``20`` of a NIR recoded before 1976 stays acceptable.
+	historic ``20`` of a NIR recoded before 1976 designates the same island. That
+	tolerance is symmetric: ``20`` faces ``2A``/``2B`` whichever side carries it,
+	while ``2A`` and ``2B`` remain two distinct departments and never match each
+	other.
 	"""
 
 	nir = str(nir_department).strip().upper()
 	declared = str(declared_department).strip().upper()
 
-	if nir in CORSICA_DEPARTMENTS:
-		return declared in (nir, CORSICA_LEGACY_DEPARTMENT)
-	return declared == nir
+	if nir == declared:
+		return True
+	if CORSICA_LEGACY_DEPARTMENT in (nir, declared):
+		other = declared if nir == CORSICA_LEGACY_DEPARTMENT else nir
+		return other in CORSICA_DEPARTMENTS
+	return False
 
 
 def split_nir(nir, nir_key=None) -> tuple[str, str | None]:
@@ -289,21 +343,41 @@ def _validate_employer(issues: list[ValidationIssue], dues: DpaeDues) -> None:
 	if _check_required(issues, "employer.siret", employer.siret, "SIRET"):
 		_check_pattern(issues, "employer.siret", employer.siret, SIRET_RE, "14 digits")
 	if _check_required(issues, "employer.ape_code", employer.ape_code, "APE/NAF code"):
-		_check_pattern(
-			issues, "employer.ape_code", employer.ape_code, APE_RE, "4 digits then an uppercase letter"
-		)
+		_check_length(issues, "employer.ape_code", employer.ape_code, APE_CODE_LENGTHS, "4 or 5 characters")
 	if _check_required(issues, "employer.urssaf_code", employer.urssaf_code, "URSSAF code"):
-		_check_pattern(issues, "employer.urssaf_code", employer.urssaf_code, URSSAF_CODE_RE, "3 digits")
+		_check_pattern(
+			issues,
+			"employer.urssaf_code",
+			employer.urssaf_code,
+			URSSAF_CODE_RE,
+			f"1 to {URSSAF_CODE_MAX_LENGTH} digits",
+		)
 
-	_check_required(
+	if _check_required(
 		issues, "employer.street_designation", employer.street_designation, "employer street designation"
-	)
-	_check_required(issues, "employer.town", employer.town, "employer town")
+	):
+		_check_max_length(issues, "employer.street_designation", employer.street_designation)
+	if _check_required(issues, "employer.town", employer.town, "employer town"):
+		_check_max_length(issues, "employer.town", employer.town)
 	if _check_required(issues, "employer.postal_code", employer.postal_code, "employer postal code"):
-		_check_pattern(issues, "employer.postal_code", employer.postal_code, POSTAL_CODE_RE, "5 digits")
+		accepted = _check_pattern(
+			issues,
+			"employer.postal_code",
+			employer.postal_code,
+			POSTAL_CODE_RE,
+			f"{POSTAL_CODE_LENGTH} digits",
+		)
+		if accepted and str(employer.postal_code) == POSTAL_CODE_FORBIDDEN:
+			_add(issues, "employer.postal_code", "invalid employer postal code (00000 is not an address)")
 
 	if not _blank(employer.phone_number):
-		_check_latin1(issues, "employer.phone_number", employer.phone_number)
+		_check_pattern(
+			issues,
+			"employer.phone_number",
+			employer.phone_number,
+			PHONE_RE,
+			f"{PHONE_NUMBER_LENGTH} digits when it is supplied",
+		)
 
 
 def _parse_date(value) -> datetime.date | None:
@@ -425,10 +499,12 @@ def _validate_employee(issues: list[ValidationIssue], prefix: str, employee) -> 
 		_add(issues, f"{prefix}.employee", "missing required employee block")
 		return
 
-	_check_required(issues, f"{prefix}.employee.surname", employee.surname, "employee surname")
-	_check_required(
+	if _check_required(issues, f"{prefix}.employee.surname", employee.surname, "employee surname"):
+		_check_max_length(issues, f"{prefix}.employee.surname", employee.surname)
+	if _check_required(
 		issues, f"{prefix}.employee.christian_name", employee.christian_name, "employee first name"
-	)
+	):
+		_check_max_length(issues, f"{prefix}.employee.christian_name", employee.christian_name)
 
 	if _check_required(issues, f"{prefix}.employee.sex_code", employee.sex_code, "sex code"):
 		if str(employee.sex_code) not in SEX_CODES:
@@ -437,7 +513,8 @@ def _validate_employee(issues: list[ValidationIssue], prefix: str, employee) -> 
 	_validate_nir(issues, prefix, employee)
 
 	_check_date(issues, f"{prefix}.employee.birth_date", employee.birth_date, required=True)
-	_check_required(issues, f"{prefix}.employee.birth_town", employee.birth_town, "birth town")
+	if _check_required(issues, f"{prefix}.employee.birth_town", employee.birth_town, "birth town"):
+		_check_max_length(issues, f"{prefix}.employee.birth_town", employee.birth_town)
 	if _check_required(
 		issues,
 		f"{prefix}.employee.birth_department_code",
@@ -530,7 +607,15 @@ def _validate_contract(
 				f"health service code must be a referenced code (digits) or one of {special}",
 			)
 
-	_check_date(issues, f"{prefix}.contract.end_date", contract.end_date, required=False)
+	end_field = f"{prefix}.contract.end_date"
+	end = _check_date(issues, end_field, contract.end_date, required=False)
+	if start is not None and end is not None and end < start:
+		_add(
+			issues,
+			end_field,
+			f"end date {end.isoformat()} precedes the start date {start.isoformat()} "
+			"(NAT/5491: the end of the contract cannot come before its start)",
+		)
 
 
 def _validate_group(

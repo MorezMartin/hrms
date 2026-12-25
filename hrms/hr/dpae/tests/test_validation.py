@@ -150,10 +150,17 @@ class TestInvalidFormats(unittest.TestCase):
 	EMPLOYER_CASES: ClassVar[list] = [
 		("siret", "1234567890123", "14 digits"),
 		("siret", "9999999999999A", "14 digits"),
-		("ape_code", "8110z", "uppercase"),
-		("ape_code", "811Z", "uppercase"),
-		("urssaf_code", "25", "3 digits"),
+		# APE/NAF: only the width is sourced (4 or 5 characters), so a 3- or
+		# 6-character code is refused and no uppercase rule is invented.
+		("ape_code", "811", "4 or 5 characters"),
+		("ape_code", "811000", "4 or 5 characters"),
+		# URSSAF code: one to three digits.
+		("urssaf_code", "2571", "1 to 3 digits"),
+		("urssaf_code", "2A5", "1 to 3 digits"),
 		("postal_code", "1400", "5 digits"),
+		("postal_code", "00000", "00000"),
+		("phone_number", "060000000", "10 digits"),
+		("phone_number", "06 00 00 00 00", "10 digits"),
 	]
 
 	def test_employer_formats(self):
@@ -224,6 +231,100 @@ class TestInvalidFormats(unittest.TestCase):
 		dues = _dues()
 		variants(dues)
 		self.assertEqual(support.issues_of(dues), [])
+
+
+class TestFieldWidths(unittest.TestCase):
+	"""``NAT/5491`` widths: telephone, postal code, 32-character texts, end date."""
+
+	def test_the_telephone_is_optional_but_ten_digits(self):
+		self.assertEqual(dpae.PHONE_NUMBER_LENGTH, 10)
+		for value in (None, ""):
+			with self.subTest(phone=repr(value)):
+				self.assertEqual(_issues(lambda d, v=value: setattr(d.employer, "phone_number", v)), [])
+		self.assertEqual(_issues(lambda d: setattr(d.employer, "phone_number", "0600000000")), [])
+		for value in ("060000000", "06000000000", "06 00 00 00 0", "060000000A"):
+			with self.subTest(phone=value):
+				fields = _fields(_issues(lambda d, v=value: setattr(d.employer, "phone_number", v)))
+				self.assertIn("employer.phone_number", fields)
+
+	def test_the_postal_code_is_five_digits_and_never_00000(self):
+		self.assertEqual(dpae.POSTAL_CODE_FORBIDDEN, "00000")
+		for value in ("14000", "97100"):
+			with self.subTest(postal_code=value):
+				self.assertEqual(_issues(lambda d, v=value: setattr(d.employer, "postal_code", v)), [])
+		for value in ("00000", "1400", "140000", "1400A"):
+			with self.subTest(postal_code=value):
+				fields = _fields(_issues(lambda d, v=value: setattr(d.employer, "postal_code", v)))
+				self.assertIn("employer.postal_code", fields)
+
+	def test_identity_and_address_texts_stop_at_32_characters(self):
+		self.assertEqual(dpae.MAX_TEXT_FIELD_LENGTH, 32)
+		limit = dpae.MAX_TEXT_FIELD_LENGTH
+		employer_fields = ("street_designation", "town")
+		employee_fields = ("surname", "christian_name", "birth_town")
+
+		def write(block, name, value):
+			def mutation(d):
+				setattr(block(d), name, value)
+
+			return mutation
+
+		for name in employer_fields:
+			field = f"employer.{name}"
+			with self.subTest(field=field):
+				self.assertEqual(_issues(write(lambda d: d.employer, name, "A" * limit)), [])
+				fields = _fields(_issues(write(lambda d: d.employer, name, "A" * (limit + 1))))
+				self.assertIn(field, fields)
+		for name in employee_fields:
+			field = f"{GROUP}.employee.{name}"
+			with self.subTest(field=field):
+				self.assertEqual(_issues(write(lambda d: d.employee_groups[0].employee, name, "A" * limit)), [])
+				fields = _fields(
+					_issues(write(lambda d: d.employee_groups[0].employee, name, "A" * (limit + 1)))
+				)
+				self.assertIn(field, fields)
+
+	def test_the_ape_naf_code_is_checked_on_its_length_alone(self):
+		self.assertEqual(tuple(dpae.APE_CODE_LENGTHS), (4, 5))
+		for value in ("8110", "8110Z", "811Z", "8110z"):
+			with self.subTest(ape_code=value):
+				self.assertEqual(_issues(lambda d, v=value: setattr(d.employer, "ape_code", v)), [])
+		for value in ("811", "8110ZZ"):
+			with self.subTest(ape_code=value):
+				fields = _fields(_issues(lambda d, v=value: setattr(d.employer, "ape_code", v)))
+				self.assertIn("employer.ape_code", fields)
+
+	def test_the_urssaf_code_is_one_to_three_digits(self):
+		self.assertEqual(dpae.URSSAF_CODE_MAX_LENGTH, 3)
+		for value in ("2", "25", "257"):
+			with self.subTest(urssaf_code=value):
+				self.assertEqual(_issues(lambda d, v=value: setattr(d.employer, "urssaf_code", v)), [])
+		for value in ("", "2571", "25A", "2 5"):
+			with self.subTest(urssaf_code=value):
+				fields = _fields(_issues(lambda d, v=value: setattr(d.employer, "urssaf_code", v)))
+				self.assertIn("employer.urssaf_code", fields)
+
+	def test_the_end_date_cannot_precede_the_start_date(self):
+		# The official example hires on 2015-07-17 and ends on 2015-09-15.
+		def set_end(value):
+			return lambda d: setattr(d.employee_groups[0].contract, "end_date", value)
+
+		for value in ("2015-09-15", "2015-07-17", None):
+			with self.subTest(end_date=value):
+				self.assertEqual(_issues(set_end(value)), [])
+
+		issues = _issues(set_end("2015-07-16"))
+		matching = [issue for issue in issues if issue.field == f"{GROUP}.contract.end_date"]
+		self.assertTrue(matching, "an end date before the start date was accepted")
+		self.assertIn("precedes the start date", matching[0].message)
+
+	def test_an_unusable_start_date_does_not_cascade_into_the_end_comparison(self):
+		# The ordering rule applies only when both dates parsed.
+		dues = _dues()
+		dues.employee_groups[0].contract.start_date = "17/07/2015"
+		fields = _fields(support.issues_of(dues))
+		self.assertIn(f"{GROUP}.contract.start_date", fields)
+		self.assertNotIn(f"{GROUP}.contract.end_date", fields)
 
 
 class TestNirRules(unittest.TestCase):
@@ -373,6 +474,23 @@ class TestNirRules(unittest.TestCase):
 			support.issues_of(self._keyed("170012A001001", birth_department_code="20")), []
 		)
 
+	def test_the_historic_corse_tolerance_is_symmetric(self):
+		# The reverse case: a NIR still saying 20 faces a form declaring 2A/2B.
+		for declared in ("2A", "2B"):
+			with self.subTest(birth_department_code=declared):
+				self.assertEqual(
+					support.issues_of(self._keyed("1700120001001", birth_department_code=declared)), []
+				)
+
+	def test_the_two_corse_letters_remain_distinct_departments(self):
+		# 20 designates the whole island before 1976; 2A and 2B do not merge.
+		self.assertTrue(dpae.departments_agree("20", "2A"))
+		self.assertTrue(dpae.departments_agree("2A", "20"))
+		self.assertTrue(dpae.departments_agree("20", "2B"))
+		self.assertTrue(dpae.departments_agree("2B", "20"))
+		self.assertFalse(dpae.departments_agree("2A", "2B"))
+		self.assertFalse(dpae.departments_agree("2B", "2A"))
+
 	def test_thirteen_character_nir_requires_a_key(self):
 		fields = _fields(support.issues_of(self._employee(support.FICTIVE_NIR, None)))
 		self.assertIn(f"{GROUP}.employee.nir_key", fields)
@@ -499,7 +617,11 @@ class TestHireWindow(unittest.TestCase):
 
 	def _dues_for(self, start_date):
 		dues = _dues()
-		dues.employee_groups[0].contract.start_date = start_date
+		contract = dues.employee_groups[0].contract
+		contract.start_date = start_date
+		# The end date follows the start date: this class is about the hire
+		# window, and the end-before-start rule must stay out of the way.
+		contract.end_date = start_date
 		return dues
 
 	def test_the_window_is_one_year_not_eight_days(self):

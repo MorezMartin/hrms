@@ -33,6 +33,7 @@ from .client import DpaeClient, DpaeResponse
 from .config import DpaeConfig, build_endpoint, encode_path_datetime, encode_path_id
 from .constants import (
 	ACCEPT_ENCODING,
+	APE_CODE_LENGTHS,
 	AUTH_CONTENT_TYPE,
 	AUTH_HEADER_PREFIX,
 	CONCENTRATOR_PORT,
@@ -59,6 +60,7 @@ from .constants import (
 	LIST_DECLARANT_PATH,
 	LIST_FLUX_PATH,
 	MAX_EMPLOYEES_PER_FLOW,
+	MAX_TEXT_FIELD_LENGTH,
 	MODE_REAL,
 	MODE_TEST,
 	MOTDEPASSE_MAX_LENGTH,
@@ -69,6 +71,9 @@ from .constants import (
 	NOM_MAX_LENGTH,
 	NOM_MIN_LENGTH,
 	OVERSEAS_DEPARTMENT_PREFIXES,
+	PHONE_NUMBER_LENGTH,
+	POSTAL_CODE_FORBIDDEN,
+	POSTAL_CODE_LENGTH,
 	PRENOM_MAX_LENGTH,
 	PRENOM_MIN_LENGTH,
 	REAL_INDICATOR,
@@ -76,6 +81,7 @@ from .constants import (
 	SERVICE_DIRECT,
 	SIRET_LENGTH,
 	TEST_INDICATOR,
+	URSSAF_CODE_MAX_LENGTH,
 	XML_ENCODING,
 )
 from .errors import (
@@ -104,6 +110,7 @@ from .xml_builder import build_dpae_xml, indicator_for_mode, payload_is_real_mod
 
 __all__ = [
 	"ACCEPT_ENCODING",
+	"APE_CODE_LENGTHS",
 	"AUTH_CONTENT_TYPE",
 	"AUTH_HEADER_PREFIX",
 	"CONCENTRATOR_PORT",
@@ -130,6 +137,7 @@ __all__ = [
 	"LIST_DECLARANT_PATH",
 	"LIST_FLUX_PATH",
 	"MAX_EMPLOYEES_PER_FLOW",
+	"MAX_TEXT_FIELD_LENGTH",
 	"MODE_REAL",
 	"MODE_TEST",
 	"MOTDEPASSE_MAX_LENGTH",
@@ -140,6 +148,9 @@ __all__ = [
 	"NOM_MAX_LENGTH",
 	"NOM_MIN_LENGTH",
 	"OVERSEAS_DEPARTMENT_PREFIXES",
+	"PHONE_NUMBER_LENGTH",
+	"POSTAL_CODE_FORBIDDEN",
+	"POSTAL_CODE_LENGTH",
 	"PRENOM_MAX_LENGTH",
 	"PRENOM_MIN_LENGTH",
 	"REAL_INDICATOR",
@@ -147,6 +158,7 @@ __all__ = [
 	"SERVICE_DIRECT",
 	"SIRET_LENGTH",
 	"TEST_INDICATOR",
+	"URSSAF_CODE_MAX_LENGTH",
 	"XML_ENCODING",
 	"Contract",
 	"DpaeAuthError",

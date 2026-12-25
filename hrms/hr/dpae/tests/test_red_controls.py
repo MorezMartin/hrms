@@ -31,12 +31,22 @@ current package. Read as a list, they say what used to be wrong:
   gzip answers documented by the guide were never offered;
 * ``NAT5491_FIELDS_WITHOUT_XML_ELEMENT`` listed fields no available source
   mandates — including a "NIR in a single element" entry contradicting the two
-  documented ``FR_NNI`` elements.
+  documented ``FR_NNI`` elements;
+* the telephone was only checked for its encoding, the postal code accepted
+  ``00000``, no identity or address text was bounded to 32 characters, the
+  APE/NAF code was pinned to "4 digits then an uppercase letter" and the URSSAF
+  code to exactly three digits, and an end date preceding the start date was
+  accepted;
+* the historic Corsican ``20`` was tolerated on one side only — a declared ``20``
+  facing a NIR ``2A``/``2B`` — and refused the other way round;
+* a gzip answer cut before its final block was inflated as far as it went and
+  returned as a document, because ``decompressor.eof`` was never asserted.
 
 They are replayed against the previous implementation with
 ``DPAE_PACKAGE_DIR=<old package> python3 -m unittest test_red_controls -v``; the
 support module then drops the fields and keywords that implementation did not
 have, so a control fails on behaviour rather than crashing on a missing symbol.
+The controls added for this change fail on commit 6b95daeb.
 """
 
 from __future__ import annotations
@@ -75,6 +85,13 @@ def _contract(**values):
 	return dues
 
 
+def _employer(**values):
+	dues = _dues()
+	for name, value in values.items():
+		setattr(dues.employer, name, value)
+	return dues
+
+
 class TestRedContractTypesAndWindow(unittest.TestCase):
 	def test_the_contract_type_labels_are_not_reversed(self):
 		# Red on ab674a5: {"1": "CDI", "2": "CDD"} — 1 is CDD, 2 is CDI.
@@ -103,7 +120,9 @@ class TestRedContractTypesAndWindow(unittest.TestCase):
 		# Red on ab674a5: the 8-day window refused both of these.
 		for start in ("2014-07-10", "2016-07-10"):
 			with self.subTest(start=start):
-				self.assertEqual(support.issues_of(_contract(start_date=start)), [])
+				# The end date follows the start: this control is about the window,
+				# so the end-before-start rule must stay silent here.
+				self.assertEqual(support.issues_of(_contract(start_date=start, end_date=start)), [])
 
 	def test_one_day_beyond_the_past_bound_is_refused(self):
 		# Red on ab674a5: the message spoke of a registration window, not a year.
@@ -494,6 +513,46 @@ class TestRedHttpGuards(unittest.TestCase):
 			client.list_returns_by_declarant("20260105123000")
 
 
+class TestRedTruncatedGzip(unittest.TestCase):
+	"""A compressed stream cut before its final block is refused, not truncated."""
+
+	DOCUMENT = b"<retours><retour code='AR'/></retours>"
+
+	def setUp(self):
+		self.server = support.LoopbackServer().__enter__()
+		self.addCleanup(self.server.__exit__, None, None, None)
+
+	def _client(self):
+		self.server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
+		client = dpae.DpaeClient(support.fictional_config(self.server.base_url))
+		client.authenticate()
+		return client
+
+	def _response_error(self):
+		return getattr(dpae, "DpaeResponseError", dpae.DpaeError)
+
+	def test_a_gzip_answer_cut_by_one_five_or_ten_bytes_is_refused(self):
+		# Red on 6b95daeb: zlib returns the bytes it managed to inflate without
+		# raising, and decompressor.eof was never asserted — so a partial document
+		# was handed back as if it were complete.
+		payload = gzip.compress(self.DOCUMENT, mtime=0)
+		self.assertGreater(len(payload), 10)
+		for cut in (1, 5, 10):
+			with self.subTest(cut=cut):
+				client = self._client()
+				self.server.queue(200, payload[:-cut], {"Content-Encoding": "gzip"})
+				with self.assertRaises(self._response_error()):
+					client.list_returns_by_declarant("20260105123000")
+
+	def test_a_truncated_deposit_answer_is_refused_too(self):
+		# Red on 6b95daeb: same inflation path, same silent partial payload.
+		payload = gzip.compress(b"<accuse>ok</accuse>", mtime=0)
+		client = self._client()
+		self.server.queue(200, payload[:-5], {"Content-Encoding": "gzip"})
+		with self.assertRaises(self._response_error()):
+			client.deposit(support.build_flow())
+
+
 class TestRedDomNirDepartment(unittest.TestCase):
 	"""An overseas NIR carries a three-digit department, not its ``97`` prefix."""
 
@@ -534,6 +593,85 @@ class TestRedDomNirDepartment(unittest.TestCase):
 		self.assertEqual(parse("1700197500000")[3], "975")
 		self.assertEqual(parse("1700175000000")[3], "75")
 		self.assertEqual(parse("170012A001001")[3], "2A")
+
+
+class TestRedCorsicaTolerance(unittest.TestCase):
+	"""The historic ``20`` faces ``2A``/``2B`` on both sides, not one."""
+
+	def test_a_nir_carrying_20_faces_a_declared_2a_and_2b(self):
+		# Red on 6b95daeb: departments_agree only tolerated 20 as the *declared*
+		# value, so a NIR still carrying the pre-1976 code was refused against a
+		# form declaring 2A or 2B — the tolerance was one-sided.
+		for declared in ("2A", "2B"):
+			with self.subTest(birth_department_code=declared):
+				issues = support.issues_of(
+					_employee(
+						nir="1700120001001",
+						nir_key=support.nir_key_for("1700120001001"),
+						birth_department_code=declared,
+					)
+				)
+				self.assertEqual(issues, [])
+
+	def test_the_tolerance_stays_symmetric_at_the_department_level(self):
+		# Red on 6b95daeb: departments_agree("20", "2A") answered False.
+		agree = getattr(dpae, "departments_agree", None)
+		self.assertIsNotNone(agree, "departments_agree must exist")
+		self.assertTrue(agree("20", "2A"))
+		self.assertTrue(agree("20", "2B"))
+		self.assertTrue(agree("2A", "20"))
+		self.assertFalse(agree("2A", "2B"))
+
+
+class TestRedNat5491FieldWidths(unittest.TestCase):
+	"""The widths relayed by NAT/5491 are applied — and only those."""
+
+	def test_a_telephone_that_is_not_ten_digits_is_refused(self):
+		# Red on 6b95daeb: the telephone was only checked for ISO-8859-1, so a
+		# nine-digit number and a spaced one were accepted.
+		for value in ("060000000", "06 00 00 00 0"):
+			with self.subTest(phone=value):
+				fields = _fields(support.issues_of(_employer(phone_number=value)))
+				self.assertIn("employer.phone_number", fields)
+
+	def test_a_ten_digit_telephone_is_accepted(self):
+		self.assertEqual(support.issues_of(_employer(phone_number="0600000000")), [])
+		self.assertEqual(support.issues_of(_employer(phone_number=None)), [])
+
+	def test_the_postal_code_00000_is_refused(self):
+		# Red on 6b95daeb: 00000 matched the five-digit pattern and passed.
+		fields = _fields(support.issues_of(_employer(postal_code="00000")))
+		self.assertIn("employer.postal_code", fields)
+
+	def test_a_text_field_longer_than_32_characters_is_refused(self):
+		# Red on 6b95daeb: no identity or address text carried a width bound.
+		too_long = "A" * 33
+		with self.subTest(field="employee.surname"):
+			fields = _fields(support.issues_of(_employee(surname=too_long)))
+			self.assertIn(f"{GROUP}.employee.surname", fields)
+		with self.subTest(field="employer.town"):
+			fields = _fields(support.issues_of(_employer(town=too_long)))
+			self.assertIn("employer.town", fields)
+
+	def test_a_four_character_ape_naf_code_is_accepted(self):
+		# Red on 6b95daeb: the pattern was "4 digits then an uppercase letter", so
+		# a four-character code — allowed by the source — was refused.
+		self.assertEqual(support.issues_of(_employer(ape_code="8110")), [])
+		self.assertEqual(support.issues_of(_employer(ape_code="811Z")), [])
+
+	def test_a_one_and_two_digit_urssaf_code_are_accepted(self):
+		# Red on 6b95daeb: exactly three digits were required.
+		self.assertEqual(support.issues_of(_employer(urssaf_code="2")), [])
+		self.assertEqual(support.issues_of(_employer(urssaf_code="25")), [])
+
+	def test_an_end_date_before_the_start_date_is_refused(self):
+		# Red on 6b95daeb: the two dates were validated independently, so
+		# end_date=2015-07-16 passed for a hire on 2015-07-17.
+		issues = support.issues_of(_contract(end_date="2015-07-16"))
+		self.assertIn(f"{GROUP}.contract.end_date", _fields(issues))
+
+	def test_an_end_date_on_the_start_day_is_accepted(self):
+		self.assertEqual(support.issues_of(_contract(end_date="2015-07-17")), [])
 
 
 class TestRedAcceptEncoding(unittest.TestCase):
