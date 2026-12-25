@@ -130,9 +130,11 @@ CONFIRMATION_ROLES = ("HR Manager", "System Manager")
 #: on is their business, granting ``Déclaré`` is not.
 AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")
 
-#: The savepoint :func:`confirm_declaration` opens around its save and the
-#: promotion that follows, so a refused promotion leaves neither a ``Déclaré``
-#: declaration nor a ``Declared`` line behind.
+#: The savepoint :func:`confirm_declaration` opens around its save, the
+#: projection of that save and the promotion that follows. Any exception rolls
+#: all three back — a refusal of the save or of its projection no more leaves a
+#: declaration behind than a refused promotion; a successful confirmation
+#: releases it.
 CONFIRMATION_SAVEPOINT = "dpae_declaration_confirmation"
 
 #: The one Timesheet status :func:`sync_timesheet_declared_status` may write, and
@@ -334,6 +336,7 @@ class DPAE(Document):
 		self.validate_declared_content()
 		self.validate_status()
 		self.validate_links()
+		self.validate_declared_timesheet_access()
 		self.validate_unique_timesheet_detail()
 		self.validate_declaration()
 		self.validate_etablissement()
@@ -589,6 +592,40 @@ class DPAE(Document):
 					self.timesheet, timesheet.company, self.company
 				),
 			)
+
+	def validate_declared_timesheet_access(self):
+		"""Refuse a declaration write on a ``Declared`` sheet the caller cannot move.
+
+		A save on an already declared sheet touches the aggregate: the projection
+		withdraws a ``Declared`` the new state no longer proves, and that
+		withdrawal is a write on the parent ``Timesheet``. It checks the roles and
+		the ``write`` permission — and it used to check them from ``on_update``,
+		that is once the row was stored: a refused check then left the
+		declaration behind, on a sheet that denies precisely the write it needed.
+
+		The gate therefore runs here, in ``validate``, before anything is
+		persisted: refused, it reaches neither the row nor the projection, so a
+		draft refused on a ``Declared`` sheet leaves the same declarations and the
+		same line statuses as before the attempt. The check itself is the one the
+		aggregate transitions use (:data:`AGGREGATE_ROLES` and the document-level
+		``write`` permission), read from the stored sheet and never from the
+		document being saved.
+
+		Only the sheet this save targets can need that check: a sheet is
+		``Declared`` when every one of its lines carries a ``Déclaré``
+		declaration, and such a declaration is frozen — it cannot move away. A
+		save on a ``Declared`` sheet is therefore either a re-save of a frozen
+		declaration or a new one on a line it does not cover, and both are decided
+		here.
+		"""
+
+		if not self.timesheet:
+			return
+		sheet_status = frappe.db.get_value("Timesheet", self.timesheet, "status")
+		if sheet_status != TIMESHEET_DECLARED_STATUS:
+			return
+		frappe.only_for(AGGREGATE_ROLES)
+		frappe.has_permission("Timesheet", "write", doc=self.timesheet, throw=True)
 
 	def validate_unique_timesheet_detail(self):
 		"""One line, one declaration: a second DPAE would declare the hire twice."""
@@ -997,11 +1034,15 @@ def confirm_declaration(doc, confirmation, *, declared_on: str | None = None):
 	:func:`sync_timesheet_declared_status`: a confirmation that declared every
 	line of a sheet must leave that sheet ``Declared``, without the caller having
 	to remember a second call. The promotion is a refusal like any other — it
-	checks its own roles and the ``write`` permission on the sheet — so both the
-	save and the promotion run inside :data:`CONFIRMATION_SAVEPOINT`: a refused
-	promotion rolls the confirmation back and re-raises, leaving the declaration
-	``Validé``, its line untouched and the sheet as it was. No half-state, where
-	the service holds a declaration the sheet denies, can be stored.
+	checks its own roles and the ``write`` permission on the sheet — so the save,
+	the projection it runs and the promotion all sit inside
+	:data:`CONFIRMATION_SAVEPOINT`. **Any** exception takes the whole workflow
+	down: the savepoint is rolled back and the exception re-raised, leaving the
+	declaration ``Validé``, its line untouched and the sheet as it was — whether
+	the refusal came from the promotion, from ``doc.save()`` or from the
+	``on_update`` projection. A confirmation that reaches the end releases the
+	savepoint. No half-state, where the service holds a declaration the sheet
+	denies, can be stored.
 	"""
 
 	if not _is_declaration_confirmation(confirmation):
@@ -1029,17 +1070,25 @@ def confirm_declaration(doc, confirmation, *, declared_on: str | None = None):
 	doc.validate()
 
 	doc.flags.dpae_declaration_confirmed = confirmation
+	previous_status = doc.status
 	frappe.db.savepoint(CONFIRMATION_SAVEPOINT)
 	try:
 		doc.status = STATUS_DECLARED
 		doc.save()
-		try:
-			sync_timesheet_declared_status(doc.timesheet)
-		except Exception:
-			# The promotion is part of this workflow, not a follow-up the caller
-			# may skip: refused, it takes the confirmation down with it.
-			frappe.db.rollback(save_point=CONFIRMATION_SAVEPOINT)
-			raise
+		sync_timesheet_declared_status(doc.timesheet)
+	except Exception:
+		# The save, the projection it triggers and the promotion are one
+		# workflow: any refusal — from ``sync_timesheet_declared_status``, from
+		# ``doc.save()`` itself or from the ``on_update`` projection — takes all
+		# of them down, so no state where the service holds a declaration the
+		# sheet denies can be stored.
+		doc.status = previous_status
+		frappe.db.rollback(save_point=CONFIRMATION_SAVEPOINT)
+		raise
+	else:
+		# Only a confirmation that reached the end of the workflow releases its
+		# savepoint: nothing is left to roll back.
+		frappe.db.release_savepoint(CONFIRMATION_SAVEPOINT)
 		return doc.status
 	finally:
 		doc.flags.pop("dpae_declaration_confirmed", None)

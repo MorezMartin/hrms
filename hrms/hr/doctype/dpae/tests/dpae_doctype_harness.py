@@ -24,10 +24,11 @@ What the double does and does not do:
   ``frappe.has_permission``, ``frappe.new_doc``, ``frappe.get_doc`` and
   ``frappe.logger`` are the only Frappe surfaces the controllers may use; an
   attribute outside that set fails loudly instead of being tolerated. The
-  ``frappe.db`` double also carries ``savepoint`` and ``rollback(save_point=)``,
-  with the semantics Frappe gives them: a snapshot of the tables is taken and a
-  rollback restores it, so a workflow that rolls its own work back can be proven
-  offline instead of trusted;
+  ``frappe.db`` double also carries ``savepoint``, ``rollback(save_point=)`` and
+  ``release_savepoint``, with the semantics Frappe gives them: a snapshot of the
+  tables is taken, a rollback restores it and a release forgets it, so a workflow
+  that rolls its own work back — or that releases what it no longer needs to roll
+  back — can be proven offline instead of trusted;
 * it mirrors the Frappe ``Password`` storage: the row keeps the masked
   placeholder (``*****``) and the value goes to a ``__Auth``-like side table that
   only ``Document.get_password`` reads. A controller that prints, copies or
@@ -298,6 +299,7 @@ class FakeDB:
 
 		if save_point is None:
 			return
+		self.store.rollbacks.append(save_point)
 		snapshot = self.store.savepoints.pop(save_point, None)
 		if snapshot is None:
 			return
@@ -305,6 +307,18 @@ class FakeDB:
 			doctype: {name: dict(row) for name, row in rows.items()}
 			for doctype, rows in snapshot.items()
 		}
+
+	def release_savepoint(self, save_point):
+		"""``frappe.db.release_savepoint``: drop the snapshot without restoring it.
+
+		Frappe releases the SQL savepoint when the transaction goes on; the double
+		forgets the copy, so a later rollback on that name restores nothing. The
+		call is also recorded, which lets a test prove the success path really
+		released it instead of leaving a snapshot behind.
+		"""
+
+		self.store.released_savepoints.append(save_point)
+		self.store.savepoints.pop(save_point, None)
 
 
 class Document:
@@ -400,6 +414,10 @@ class Store:
 		self._seed_auth = {}
 		#: Table snapshots the ``frappe.db.savepoint`` double keeps, by name.
 		self.savepoints = {}
+		#: Savepoint names rolled back, in order: the atomicity tests read them.
+		self.rollbacks = []
+		#: Savepoint names released, in order: a success must release its own.
+		self.released_savepoints = []
 		self.db = FakeDB(self)
 
 	def meta_for(self, doctype) -> dict:
@@ -539,6 +557,8 @@ class Store:
 		self.session_roles = {"HR Manager"}
 		self._series = {}
 		self.savepoints.clear()
+		self.rollbacks.clear()
+		self.released_savepoints.clear()
 
 	# -- frappe entry points -------------------------------------------------
 	def create_custom_fields(self, fields, ignore_validate=False, **kwargs):
@@ -845,12 +865,16 @@ def reset():
 	_ACTIVE_STORE.restore()
 
 
-def complete_declaration(store, **overrides):
-	"""Insert a complete draft, then apply ``overrides`` and save it again."""
+def complete_declaration(store, detail=DETAIL, **overrides):
+	"""Insert a complete draft on ``detail``, then apply ``overrides`` to it.
+
+	``detail`` is read at insert time — the declaration is built for that line —
+	while the overrides land on the document afterwards, as a desk edit would.
+	"""
 
 	doc = store.new_doc(
 		DPAE_DOCTYPE,
-		timesheet_detail=DETAIL,
+		timesheet_detail=detail,
 		timesheet=TIMESHEET,
 		employee=EMPLOYEE,
 		employee_name=EMPLOYEE_NAME,

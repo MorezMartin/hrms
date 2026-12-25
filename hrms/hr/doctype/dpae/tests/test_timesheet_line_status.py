@@ -44,6 +44,17 @@ executes the ``line_status`` and ``dpae`` modules of ``c2c3efe`` under the same
 double and shows the three probes fail there: the empty sheet is accepted, the
 confirmation leaves the sheet ``Draft``, and a ``Sales User`` withdraws without a
 permission.
+
+Two last gates close the aggregate: ``RefusedDraftOnDeclaredSheetTest`` shows a
+draft refused on an already ``Declared`` sheet leaves no declaration and no line
+behind — the roles and the ``write`` permission are checked in ``validate``,
+before anything is stored, instead of from ``on_update`` where the row was
+already written — and ``ConfirmationSavepointTest`` shows the confirmation
+cancels **any** exception, from the promotion as well as from ``doc.save()`` or
+its projection, and releases its savepoint when it succeeds.
+``RefusedSaveRedControlTest`` executes the ``dpae`` module of ``425bd483`` under
+the same double and shows the refused draft stayed in the table there, with no
+savepoint release at all.
 """
 
 from __future__ import annotations
@@ -84,6 +95,9 @@ PRE_INTEGRITY_COMMIT = "00c6154b986c8df6abe3dd03caad5afdcfd07f08"
 #: The commit of this package before the aggregate gate: empty sheets passed, the
 #: confirmation did not promote, and a withdrawal needed no permission.
 PRE_AGGREGATE_COMMIT = "c2c3efe79eeebb737c3080849758681dcb934860"
+#: The commit of this package before the pre-persistence gate and the savepoint
+#: release: a draft refused on a ``Declared`` sheet stayed in the table.
+PRE_SAVEPOINT_COMMIT = "425bd483634b81cb0ff85bc2248a015aac2d9f5b"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -224,6 +238,15 @@ class LineStatusTestCase(unittest.TestCase):
 
 		frappe.has_permission = refusing
 		self.addCleanup(setattr, frappe, "has_permission", original)
+
+	def use_controller(self, controller_class):
+		"""Run ``controller_class`` in place of the shipped ``DPAE`` for one test."""
+
+		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
+		self.store.doctype_classes[harness.DPAE_DOCTYPE] = controller_class
+		self.addCleanup(
+			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
+		)
 
 
 class FieldSchemaTest(LineStatusTestCase):
@@ -1549,13 +1572,6 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 		exec(compile(source, module.__file__, "exec"), module.__dict__)
 		return module
 
-	def use_controller(self, controller_class):
-		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
-		self.store.doctype_classes[harness.DPAE_DOCTYPE] = controller_class
-		self.addCleanup(
-			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
-		)
-
 	def move_target(self):
 		self.add_line()
 		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
@@ -1669,13 +1685,6 @@ class AggregateGateRedControlTest(LineStatusTestCase):
 		exec(compile(source, module.__file__, "exec"), module.__dict__)
 		return module
 
-	def use_controller(self, controller_class):
-		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
-		self.store.doctype_classes[harness.DPAE_DOCTYPE] = controller_class
-		self.addCleanup(
-			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
-		)
-
 	def test_the_base_accepted_a_declared_empty_sheet(self):
 		self.base_line_status.reconcile_timesheet_detail_statuses(
 			harness._dict(time_logs=[], status="Declared")
@@ -1732,6 +1741,330 @@ class AggregateGateRedControlTest(LineStatusTestCase):
 			)
 		self.assertEqual(self.sheet()["status"], "Declared")
 		self.assertEqual(self.stored_line_status(), "Declared")
+
+
+# --- older commits, executed as they shipped --------------------------------
+
+
+def source_at_commit(commit, path):
+	"""Read ``path`` as it was at ``commit``, from the repository itself."""
+
+	result = subprocess.run(
+		["git", "-C", REPO_ROOT, "show", f"{commit}:{path}"],
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=60,
+	)
+	if result.returncode != 0:
+		raise unittest.SkipTest(f"cannot read {path} at {commit}: {result.stderr.strip()}")
+	return result.stdout
+
+
+def load_source_module(name, source, path):
+	"""Execute ``source`` as the module ``name``, as an import of it would."""
+
+	module = types.ModuleType(name)
+	module.__file__ = path
+	exec(compile(source, module.__file__, "exec"), module.__dict__)
+	return module
+
+
+class RefusedDraftOnDeclaredSheetTest(LineStatusTestCase):
+	"""A draft refused on a ``Declared`` sheet leaves neither row nor line behind.
+
+	The architect probe: a sheet already ``Declared`` whose second line has no
+	declaration, an ``HR User`` whose ``Timesheet`` write is refused, and a
+	complete draft to insert on that second line. The withdrawal the insert
+	needs is a write on the parent sheet, so the roles and the ``write``
+	permission are checked in ``validate`` — before anything is persisted — and a
+	refusal reaches neither the new row nor a line.
+	"""
+
+	def declared_sheet(self):
+		"""One ``Declared`` line, one line no declaration covers, aggregate proven."""
+
+		self.declare()
+		self.parent_status("Declared")
+		self.add_line(SECOND_DETAIL)
+		self.line(SECOND_DETAIL)["sales_order"] = harness.SALES_ORDER
+		self.assertIsNone(self.stored_line_status(SECOND_DETAIL))
+		return SECOND_DETAIL
+
+	def declaration_statuses(self):
+		return sorted(
+			row.get("status") for row in self.store.tables[harness.DPAE_DOCTYPE].values()
+		)
+
+	def test_a_refused_draft_leaves_no_declaration_behind(self):
+		detail = self.declared_sheet()
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			harness.complete_declaration(self.store, detail=detail)
+
+		self.assertEqual(len(self.store.tables[harness.DPAE_DOCTYPE]), 1)
+		self.assertEqual(self.declaration_statuses(), ["Déclaré"])
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Declared")
+		self.assertIsNone(self.stored_line_status(detail))
+
+	def test_the_refusal_is_the_parent_write_the_save_lacks(self):
+		detail = self.declared_sheet()
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError) as raised:
+			harness.complete_declaration(self.store, detail=detail)
+		self.assertIn("Timesheet", str(raised.exception))
+
+	def test_the_draft_lands_once_the_sheet_allows_the_write(self):
+		detail = self.declared_sheet()
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+		with self.assertRaises(harness.PermissionError):
+			harness.complete_declaration(self.store, detail=detail)
+
+		sys.modules["frappe"].has_permission = self.store.has_permission
+		doc = harness.complete_declaration(self.store, detail=detail)
+
+		self.assertEqual(len(self.store.tables[harness.DPAE_DOCTYPE]), 2)
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Brouillon")
+		# The draft proves nothing about the second line: the aggregate it no
+		# longer covers is withdrawn in the same save.
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.stored_line_status(detail), "Draft")
+
+	def test_the_gate_only_guards_a_declared_sheet(self):
+		"""A draft on a sheet nobody declared needs no aggregate permission."""
+
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+
+		doc = harness.complete_declaration(self.store)
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Brouillon")
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.stored_line_status(), "Draft")
+
+	def test_a_non_hr_role_cannot_write_on_a_declared_sheet(self):
+		detail = self.declared_sheet()
+		self.store.session_roles = {"Sales User"}
+
+		with self.assertRaises(harness.PermissionError):
+			harness.complete_declaration(self.store, detail=detail)
+
+		self.assertEqual(len(self.store.tables[harness.DPAE_DOCTYPE]), 1)
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_a_system_manager_may_write_on_a_declared_sheet(self):
+		detail = self.declared_sheet()
+		self.store.session_roles = {"System Manager"}
+
+		harness.complete_declaration(self.store, detail=detail)
+
+		self.assertEqual(len(self.store.tables[harness.DPAE_DOCTYPE]), 2)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_a_gate_left_in_on_update_is_caught(self):
+		"""Sensitivity: the very same check after the store leaves the row behind."""
+
+		class LateGate(CONTROLLER.DPAE):
+			def validate_declared_timesheet_access(self):
+				return None
+
+			def on_update(self):
+				self.validate_declared_timesheet_access()
+				self.project_line_status()
+
+		self.use_controller(LateGate)
+		detail = self.declared_sheet()
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			harness.complete_declaration(self.store, detail=detail)
+
+		self.assertEqual(len(self.store.tables[harness.DPAE_DOCTYPE]), 2)
+		self.assertIsNone(self.stored_line_status(detail))
+
+	def test_an_update_of_a_declared_declaration_is_gated_too(self):
+		doc = self.confirmed()
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+		before = dict(self.store.tables[harness.DPAE_DOCTYPE][doc.name])
+
+		with self.assertRaises(harness.PermissionError):
+			doc.save()
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name], before)
+		self.assertEqual(self.stored_line_status(), "Declared")
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+
+class ConfirmationSavepointTest(LineStatusTestCase):
+	"""The confirmation cancels any exception and releases its savepoint.
+
+	The savepoint covers ``doc.save()``, the projection that save runs and the
+	promotion that follows: a failure of any of them rolls the whole workflow
+	back, and only a confirmation that reached its end releases it.
+	"""
+
+	def test_an_exception_of_the_projection_rolls_the_confirmation_back(self):
+		doc = self.validated()
+
+		def explode():
+			raise RuntimeError("projection failure")
+
+		doc.project_line_status = explode
+		with self.assertRaises(RuntimeError):
+			self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Validé")
+		# The in-memory document is put back too: a caller that catches the
+		# exception must not read a ``Déclaré`` the database does not hold.
+		self.assertEqual(doc.status, "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIn(self.controller.CONFIRMATION_SAVEPOINT, self.store.rollbacks)
+		self.assertEqual(self.store.savepoints, {})
+
+	def test_an_exception_of_the_save_rolls_the_confirmation_back(self):
+		doc = self.validated()
+
+		def failing_save(*args, **kwargs):
+			raise RuntimeError("save failure")
+
+		doc.save = failing_save
+		with self.assertRaises(RuntimeError):
+			self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIn(self.controller.CONFIRMATION_SAVEPOINT, self.store.rollbacks)
+		self.assertNotIn(
+			self.controller.CONFIRMATION_SAVEPOINT, self.store.released_savepoints
+		)
+
+	def test_a_successful_confirmation_releases_its_savepoint(self):
+		doc = self.validated()
+
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+
+		self.assertEqual(
+			self.store.released_savepoints, [self.controller.CONFIRMATION_SAVEPOINT]
+		)
+		self.assertEqual(self.store.rollbacks, [])
+		self.assertEqual(self.store.savepoints, {})
+		self.assertEqual(self.stored_line_status(), "Declared")
+
+	def test_the_released_savepoint_restores_nothing(self):
+		"""Release has an effect: a later rollback on that name leaves the tables alone."""
+
+		doc = self.validated()
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		before = {
+			doctype: {name: dict(row) for name, row in rows.items()}
+			for doctype, rows in self.store.tables.items()
+		}
+
+		sys.modules["frappe"].db.rollback(save_point=self.controller.CONFIRMATION_SAVEPOINT)
+
+		self.assertEqual(self.store.tables, before)
+		self.assertEqual(self.stored_line_status(), "Declared")
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_a_refused_promotion_rolls_back_without_releasing(self):
+		doc = self.validated()
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+
+		self.assertIn(self.controller.CONFIRMATION_SAVEPOINT, self.store.rollbacks)
+		self.assertNotIn(
+			self.controller.CONFIRMATION_SAVEPOINT, self.store.released_savepoints
+		)
+
+
+class RefusedSaveRedControlTest(LineStatusTestCase):
+	"""The pre-persistence gate and the savepoint release are new.
+
+	The ``dpae`` module of ``425bd483`` is executed here, from the commit itself
+	and under the same double, so this is the behaviour the architect probe found
+	and not a re-reading of the sources: the roles and the ``write`` permission
+	were checked from ``on_update``, once the row was stored, so a refused draft
+	stayed in the table; and the confirmation neither cancelled a failure of
+	``doc.save()`` nor of its projection, nor released its savepoint on success.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		source = source_at_commit(PRE_SAVEPOINT_COMMIT, "hrms/hr/doctype/dpae/dpae.py")
+		cls.base = load_source_module("dpae_pre_savepoint_under_test", source, CONTROLLER_PATH)
+
+	def use_base(self, doc=None):
+		self.use_controller(self.base.DPAE)
+		return doc
+
+	def base_declared_sheet(self):
+		"""The probe's state, built by the controller of the tested commit."""
+
+		self.use_base()
+		self.declare()
+		self.parent_status("Declared")
+		self.add_line(SECOND_DETAIL)
+		self.line(SECOND_DETAIL)["sales_order"] = harness.SALES_ORDER
+		return SECOND_DETAIL
+
+	def test_the_base_kept_the_refused_draft(self):
+		detail = self.base_declared_sheet()
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			harness.complete_declaration(self.store, detail=detail)
+
+		rows = self.store.tables[harness.DPAE_DOCTYPE]
+		self.assertEqual(len(rows), 2)
+		self.assertEqual(
+			sorted(row.get("status") for row in rows.values()), ["Brouillon", "Déclaré"]
+		)
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertIsNone(self.stored_line_status(detail))
+		self.assertEqual(self.stored_line_status(harness.DETAIL), "Declared")
+
+	def test_the_base_released_no_savepoint(self):
+		self.use_base()
+		doc = harness.complete_declaration(self.store)
+		doc.status = "Validé"
+		doc.save()
+
+		self.base.confirm_declaration(doc, self.base.DECLARATION_CONFIRMATION)
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Déclaré")
+		self.assertEqual(self.store.released_savepoints, [])
+		self.assertIn(self.base.CONFIRMATION_SAVEPOINT, self.store.savepoints)
+
+	def test_the_base_left_a_half_state_on_a_failed_projection(self):
+		self.use_base()
+		doc = harness.complete_declaration(self.store)
+		doc.status = "Validé"
+		doc.save()
+
+		def explode():
+			raise RuntimeError("projection failure")
+
+		doc.project_line_status = explode
+		with self.assertRaises(RuntimeError):
+			self.base.confirm_declaration(doc, self.base.DECLARATION_CONFIRMATION)
+
+		# The row of the failed save stayed stored: that commit only rolled a
+		# refused promotion back, not an exception raised by its own save.
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Déclaré")
+		self.assertEqual(self.sheet()["status"], "Draft")
 
 
 if __name__ == "__main__":
