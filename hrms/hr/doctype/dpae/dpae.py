@@ -36,17 +36,22 @@ server-side, non-whitelisted proof (:data:`DECLARATION_CONFIRMATION`) whose
 mirrors an existing declaration on the parent ``Timesheet``. No "deposited" or
 "real" state exists, and no URSSAF deposit is implemented here.
 
-Each save also projects the status on the ``Timesheet Detail`` line it declares,
-in the custom field ``dpae_status`` (``Non déclaré``, ``Brouillon``, ``Validé``,
-``Test``, ``Déclaré``) described by
+Each stored save also projects the status on the ``Timesheet Detail`` line it
+declares, in the custom field ``dpae_status`` (``Non déclaré``, ``Brouillon``,
+``Validé``, ``Test``, ``Déclaré``) described by
 :mod:`hrms.hr.doctype.dpae.line_status`: a declaration is one line, so a
 partially covered timesheet must say which lines are declared. The projection is
-one-way — :meth:`DPAE.sync_line_status` writes the line, nothing on the line is
-read back into the declaration — and the parent aggregate keeps reading the
+written from ``on_update``, therefore **after** the row is stored, and never from
+``validate``: an insert or an update this DocType refuses leaves every line
+status untouched, where a projection written during ``validate`` would have
+declared the line of a declaration that never existed. It is one-way —
+:meth:`DPAE.project_line_status` writes the line, nothing on the line is read
+back into the declaration — and the parent aggregate keeps reading the
 declaration statuses themselves, so a line value forced into a payload can never
 declare a timesheet. A line loses its status as soon as it loses its
 declaration: removing the document resets it, and moving the link to another
-line of the same sheet resets the line it leaves.
+line of the same sheet resets the line it leaves, using the previous link
+captured before the update.
 
 The subscriber account is not carried by this DocType: it lives on
 ``Etablissement``, one SIRET per establishment, the password in a ``Password``
@@ -267,7 +272,7 @@ class DPAE(Document):
 		self.validate_unique_timesheet_detail()
 		self.validate_declaration()
 		self.validate_etablissement()
-		self.sync_line_status()
+		self.remember_previous_line()
 
 	def validate_status(self):
 		if self.status not in STATUSES:
@@ -314,12 +319,25 @@ class DPAE(Document):
 			return None
 		return frappe.db.get_value("DPAE", self.name, "status")
 
-	def sync_line_status(self):
+	def on_update(self):
+		"""Project this declaration on its line, once the save is really stored.
+
+		Frappe calls ``on_update`` on an insert as well as on an update, and only
+		after the row was written, so this is the first point where the
+		declaration exists to be projected. ``validate`` writes nothing: an
+		insert or an update it refuses — a missing employee or company, a link
+		that does not describe the same line, a status no save may produce —
+		leaves every line status exactly as it was.
+		"""
+
+		self.project_line_status()
+
+	def project_line_status(self) -> None:
 		"""Mirror this declaration's status on its ``Timesheet Detail`` line.
 
 		The line field is a projection of the declaration, never an input: each
-		save recomputes it from the status this document really carries, so a
-		``Déclaré`` only ever reaches the line through
+		stored save recomputes it from the status this document really carries,
+		so a ``Déclaré`` only ever reaches the line through
 		:func:`confirm_declaration` — the single path that writes that status.
 
 		The write is a column update on the line, not a save of the parent
@@ -330,20 +348,37 @@ class DPAE(Document):
 		self.release_previous_line()
 		sync_detail_status(self.timesheet_detail, self.status)
 
+	def remember_previous_line(self) -> None:
+		"""Capture the link this save is about to replace, before it is written.
+
+		Read at the end of ``validate``, where the stored row still is the
+		previous one, and kept on ``flags`` — an attribute no column stores —
+		so :meth:`release_previous_line` never has to read the new link back
+		after the update. The projection consumes it, so a completed save leaves
+		no trace on ``flags``, and a refused ``validate`` never reaches this
+		call at all — a refused save does not even project.
+		"""
+
+		self.flags.dpae_previous_timesheet_detail = (
+			frappe.db.get_value("DPAE", self.name, "timesheet_detail") if self.name else None
+		)
+
 	def release_previous_line(self) -> None:
 		"""Put the line this declaration leaves back to ``Non déclaré``.
 
 		``timesheet_detail`` stays editable, so HR may move a draft to another
 		line of the same sheet. The line it leaves is then covered by no
 		declaration at all, and a stored ``Validé`` there would claim one that
-		does not exist. One column is read from this document's own row — never a
-		secret — and nothing is written when the link did not move, which keeps a
-		plain re-save a no-op.
+		does not exist. The previous link is the one :meth:`remember_previous_line`
+		captured before the update — consumed here, never read back from the
+		database after the row moved — and nothing is written when the link did
+		not move, which keeps a plain re-save a no-op.
 		"""
 
-		if not self.name or not self.timesheet_detail:
+		flags = getattr(self, "flags", None)
+		if flags is None:
 			return
-		previous = frappe.db.get_value("DPAE", self.name, "timesheet_detail")
+		previous = flags.pop("dpae_previous_timesheet_detail", None)
 		if previous and previous != self.timesheet_detail:
 			reset_detail_status(previous)
 

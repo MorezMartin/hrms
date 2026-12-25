@@ -7,17 +7,24 @@ Frappe double of :mod:`dpae_doctype_harness`, from the repository root:
 
     python3 -m unittest discover -s hrms/hr/doctype/dpae/tests -p 'test_*.py'
 
-Covered, as the contract requires: the schema of the custom field and the HRMS
-installation path that creates it (``get_custom_fields()`` and the ``v16_0``
-patch, both idempotent, no network, no ERPNext change); the synchronisation of
-every status — no declaration, draft, ``Validé``, ``Test``, and ``Déclaré``
+Every status — no declaration, draft, ``Validé``, ``Test``, and ``Déclaré``
 produced only by the server-side confirmation — the idempotent backfill of the
 existing lines, and the two guards that keep the value server-owned: the
 ``Timesheet`` validate hook that rewrites a payload, and a parent ``Declared``
 transition that reads the declarations themselves so a forced line value cannot
-declare a sheet. The last class is the red control against the base commit
-``270c1c771c8d11ebc578a182bb4c48c295b43727``: it proves the behaviour is absent
-before this change, instead of asserting it is present now.
+declare a sheet.
+
+The projection is written from ``on_update``, after the declaration is stored,
+so this suite also covers its atomicity: an insert refused by the mandatory check
+and an update refused by the link check leave every line status exactly as it
+was. ``AtomicityTest`` asserts it, and ``PersistenceGateRedControlTest`` proves it
+is new — the interrupted controller of ``8d93ad6`` is executed under the same
+double and really does declare the line of a refused insert.
+
+The last two classes are the red controls against the commits this package builds
+on: ``270c1c7`` (``RedControlTest``) had no line status at all, and ``8d93ad6``
+(``PersistenceGateRedControlTest``) projected from ``validate``. Both prove the
+behaviour is absent before, instead of asserting it is present now.
 """
 
 from __future__ import annotations
@@ -43,12 +50,15 @@ REPO_ROOT = harness.REPO_ROOT
 SETUP_PATH = os.path.join(REPO_ROOT, "hrms", "setup.py")
 PATCHES_PATH = os.path.join(REPO_ROOT, "hrms", "patches.txt")
 HOOKS_PATH = os.path.join(REPO_ROOT, "hrms", "hooks.py")
+CONTROLLER_PATH = os.path.join(REPO_ROOT, "hrms", "hr", "doctype", "dpae", "dpae.py")
 PATCH_PATH = os.path.join(
 	REPO_ROOT, "hrms", "patches", "v16_0", "add_dpae_status_to_timesheet_detail.py"
 )
 
 #: The commit this package builds on. Its behaviour is the red control's target.
 BASE_COMMIT = "270c1c771c8d11ebc578a182bb4c48c295b43727"
+#: The interrupted commit this correction replaces: it projected from ``validate``.
+INTERRUPTED_COMMIT = "8d93ad679480af56cbad07002862bf152f796f3e"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -316,6 +326,174 @@ class SyncTest(LineStatusTestCase):
 		)
 
 
+class AtomicityTest(LineStatusTestCase):
+	"""A refused save writes no line status: the projection is post-persistence."""
+
+	def draft(self, **overrides):
+		"""A complete draft the double has not stored yet, so a test can refuse it."""
+
+		values = {
+			"timesheet_detail": harness.DETAIL,
+			"timesheet": harness.TIMESHEET,
+			"company": harness.COMPANY,
+			"sales_order": harness.SALES_ORDER,
+			"status": "Brouillon",
+			"declared_on": harness.DECLARED_ON,
+			"etablissement": harness.ETABLISSEMENT,
+			**harness.COMPLETE_DECLARATION,
+		}
+		values.update(overrides)
+		return self.store.new_doc(harness.DPAE_DOCTYPE, **values)
+
+	def test_a_refused_insert_writes_no_line_status(self):
+		# ``employee`` is mandatory and absent: the insert never reaches the store.
+		doc = self.draft()
+		with self.assertRaises(harness.MandatoryError):
+			doc.insert()
+		self.assertIsNone(self.stored_line_status())
+		self.assertEqual(self.line_status.line_status(harness.DETAIL), "Non déclaré")
+
+	def test_a_refused_insert_creates_no_declaration_at_all(self):
+		doc = self.draft()
+		with self.assertRaises(harness.MandatoryError):
+			doc.insert()
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
+
+	def test_a_refused_insert_leaves_the_other_lines_alone(self):
+		self.add_line()
+		self.add_line(THIRD_DETAIL)
+		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
+		self.controller.create_from_timesheet_detail(harness.DETAIL)
+		self.assertEqual(self.stored_line_status(), "Brouillon")
+
+		doc = self.draft(timesheet_detail=SECOND_DETAIL)
+		with self.assertRaises(harness.MandatoryError):
+			doc.insert()
+
+		self.assertEqual(self.stored_line_status(), "Brouillon")
+		self.assertIsNone(self.stored_line_status(SECOND_DETAIL))
+		self.assertIsNone(self.stored_line_status(THIRD_DETAIL))
+
+	def test_a_refused_update_keeps_the_stored_status(self):
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Validé")
+
+		# The same update, refused by the mandatory check after ``validate``.
+		doc.employee = None
+		with self.assertRaises(harness.MandatoryError):
+			doc.save()
+
+		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(
+			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "employee"), harness.EMPLOYEE
+		)
+
+	def test_a_refused_link_change_keeps_both_lines(self):
+		"""A move to a line of another sheet is refused: neither line moves."""
+
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Validé")
+
+		doc.timesheet_detail = harness.OTHER_DETAIL
+		with self.assertRaises(harness.ValidationError):
+			doc.save()
+
+		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertIsNone(self.stored_line_status(harness.OTHER_DETAIL))
+		self.assertEqual(
+			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "timesheet_detail"),
+			harness.DETAIL,
+		)
+
+	def test_a_refused_link_change_does_not_undeclare_the_line_it_would_leave(self):
+		"""``release_previous_line`` only runs on a stored move, never before it."""
+
+		self.add_line()
+		self.store.tables["Timesheet Detail"][SECOND_DETAIL]["sales_order"] = harness.SALES_ORDER
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Validé")
+
+		# Both the line and the sheet move, but the order no longer matches, so
+		# the update is refused — and the line this declaration would leave keeps
+		# the status its declaration still gives it.
+		doc.timesheet_detail = harness.OTHER_DETAIL
+		doc.timesheet = harness.OTHER_TIMESHEET
+		with self.assertRaises(harness.ValidationError):
+			doc.save()
+
+		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertIsNone(self.stored_line_status(harness.OTHER_DETAIL))
+
+	def test_a_refused_status_is_written_nowhere(self):
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+
+		doc.status = "Déposé"
+		with self.assertRaises(harness.ValidationError):
+			doc.save()
+
+		self.assertEqual(self.stored_line_status(), "Validé")
+		self.assertEqual(
+			self.store.db.get_value(harness.DPAE_DOCTYPE, doc.name, "status"), "Validé"
+		)
+
+	def test_calling_validate_alone_writes_nothing(self):
+		doc = self.draft()
+		doc.employee = harness.EMPLOYEE
+		doc.validate()
+		self.assertIsNone(self.stored_line_status())
+
+	def test_the_projection_runs_after_the_row_is_stored(self):
+		"""At the moment of the write, the declaration is already in the table."""
+
+		seen = []
+		original = CONTROLLER.sync_detail_status
+
+		def spy(detail_name, declaration_status=None):
+			seen.append(len(self.store.tables[harness.DPAE_DOCTYPE]))
+			return original(detail_name, declaration_status)
+
+		CONTROLLER.sync_detail_status = spy
+		self.addCleanup(setattr, CONTROLLER, "sync_detail_status", original)
+
+		self.complete()
+		self.assertEqual(seen, [1])
+
+	def test_the_controller_projects_from_on_update_not_from_validate(self):
+		tree = ast.parse(source_of(CONTROLLER_PATH))
+		controller = next(
+			node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DPAE"
+		)
+		methods = {
+			node.name: node for node in controller.body if isinstance(node, ast.FunctionDef)
+		}
+
+		def calls(method):
+			return {
+				node.func.attr
+				for node in ast.walk(methods[method])
+				if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+			}
+
+		writers = {
+			"project_line_status",
+			"release_previous_line",
+			"reset_detail_status",
+			"sync_detail_status",
+		}
+		self.assertEqual(calls("validate") & writers, set())
+		self.assertIn("project_line_status", calls("on_update"))
+		self.assertIn("on_update", methods)
+
+
 class BackfillTest(LineStatusTestCase):
 	"""Existing lines are initialised from their declarations, twice safely."""
 
@@ -566,6 +744,141 @@ class RedControlTest(LineStatusTestCase):
 			self.store.doctype_classes[harness.DPAE_DOCTYPE] = saved
 
 		self.assertNotIn("dpae_status", self.line())
+
+
+class PersistenceGateRedControlTest(LineStatusTestCase):
+	"""The gate is new: at ``8d93ad6`` the projection ran inside ``validate``.
+
+	The interrupted commit published the line status before the declaration was
+	stored, so an insert refused for a missing mandatory field still declared the
+	line of a declaration that never existed. The controller of that commit is
+	executed here, from the commit itself and under the same double, which makes
+	this the pre-correction behaviour and not a re-reading of the sources.
+	"""
+
+	def interrupted_source(self, path):
+		result = subprocess.run(
+			["git", "-C", REPO_ROOT, "show", f"{INTERRUPTED_COMMIT}:{path}"],
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=60,
+		)
+		if result.returncode != 0:
+			raise unittest.SkipTest(
+				f"cannot read {path} at {INTERRUPTED_COMMIT}: {result.stderr.strip()}"
+			)
+		return result.stdout
+
+	def load_interrupted_controller(self):
+		source = self.interrupted_source("hrms/hr/doctype/dpae/dpae.py")
+		module = types.ModuleType("dpae_interrupted_under_test")
+		module.__file__ = CONTROLLER_PATH
+		exec(compile(source, module.__file__, "exec"), module.__dict__)
+		return module
+
+	def use_interrupted_controller(self, module):
+		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
+		self.store.doctype_classes[harness.DPAE_DOCTYPE] = module.DPAE
+		self.addCleanup(
+			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
+		)
+
+	def refused_insert(self):
+		"""A draft without ``employee``: the mandatory check refuses it."""
+
+		doc = self.store.new_doc(
+			harness.DPAE_DOCTYPE,
+			timesheet_detail=harness.DETAIL,
+			timesheet=harness.TIMESHEET,
+			company=harness.COMPANY,
+			sales_order=harness.SALES_ORDER,
+			status="Brouillon",
+			declared_on=harness.DECLARED_ON,
+			etablissement=harness.ETABLISSEMENT,
+			**harness.COMPLETE_DECLARATION,
+		)
+		with self.assertRaises(harness.MandatoryError):
+			doc.insert()
+
+	def test_the_interrupted_controller_projects_from_validate(self):
+		tree = ast.parse(self.interrupted_source("hrms/hr/doctype/dpae/dpae.py"))
+		controller = next(
+			node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DPAE"
+		)
+		validate = next(
+			node
+			for node in controller.body
+			if isinstance(node, ast.FunctionDef) and node.name == "validate"
+		)
+		self.assertIn(
+			"sync_line_status",
+			{
+				node.func.attr
+				for node in ast.walk(validate)
+				if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+			},
+		)
+		self.assertFalse(
+			any(
+				isinstance(node, ast.FunctionDef) and node.name == "on_update"
+				for node in controller.body
+			)
+		)
+
+	def test_the_interrupted_controller_declares_the_line_of_a_refused_insert(self):
+		module = self.load_interrupted_controller()
+		self.use_interrupted_controller(module)
+
+		self.refused_insert()
+
+		# No declaration was stored — and the line still says a draft exists.
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
+		self.assertEqual(self.stored_line_status(), "Brouillon")
+
+	def test_the_corrected_controller_leaves_that_line_undeclared(self):
+		"""The very same refused insert, through the controller under test."""
+
+		self.refused_insert()
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
+		self.assertIsNone(self.stored_line_status())
+
+	def test_a_projection_slipped_back_into_validate_is_caught(self):
+		"""Sensitivity of the atomicity tests: an eager projection is detected."""
+
+		controller = CONTROLLER
+
+		class EagerProjection(controller.DPAE):
+			def validate(self):
+				self.project_line_status()
+				super().validate()
+
+		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
+		self.store.doctype_classes[harness.DPAE_DOCTYPE] = EagerProjection
+		self.addCleanup(
+			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
+		)
+
+		doc = self.store.new_doc(
+			harness.DPAE_DOCTYPE,
+			timesheet_detail=harness.DETAIL,
+			timesheet=harness.TIMESHEET,
+			company=harness.COMPANY,
+			sales_order=harness.SALES_ORDER,
+			status="Validé",
+			declared_on=harness.DECLARED_ON,
+			etablissement=harness.ETABLISSEMENT,
+			**harness.COMPLETE_DECLARATION,
+			employee=harness.EMPLOYEE,
+		)
+		# The link refuses the save — after the eager projection already wrote.
+		doc.timesheet = harness.OTHER_TIMESHEET
+		with self.assertRaises(harness.ValidationError):
+			doc.insert()
+
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], {})
+		self.assertEqual(self.stored_line_status(), "Validé")
 
 
 if __name__ == "__main__":

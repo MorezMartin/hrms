@@ -14,6 +14,11 @@ What the double does and does not do:
   metadata the DocTypes do not declare;
 * it applies defaults, then ``validate``, then the mandatory check, then the
   autoname — the order Frappe uses on ``insert``;
+* it stores the row, then runs the hooks Frappe runs *after* the store —
+  ``after_insert`` on a new row, ``on_update`` on both an insert and an update.
+  A save the double refuses reaches neither, so a projection written from
+  ``on_update`` is proven to be gated on the persistence, and a test can show
+  what a projection hidden in ``validate`` would have written instead;
 * it stores rows in memory only, with no database, no permission cache and no
   network. ``frappe.db``, ``frappe.throw``, ``frappe.only_for``,
   ``frappe.has_permission``, ``frappe.new_doc``, ``frappe.get_doc`` and
@@ -607,6 +612,7 @@ class Store:
 	def insert(self, doc):
 		doctype = getattr(doc, "doctype", None) or DPAE_DOCTYPE
 		meta = self.meta_for(doctype)
+		is_new = not doc.name
 
 		for field in meta["fields"]:
 			name = field["fieldname"]
@@ -638,7 +644,24 @@ class Store:
 		row.update({"doctype": doctype, "docstatus": 0, "creation": f"{_nowdate()} 00:00:00"})
 		self.tables.setdefault(doctype, {})[doc.name] = row
 		self.record_version(row, meta)
+		self.run_after_save_hooks(doc, is_new)
 		return doc
+
+	def run_after_save_hooks(self, doc, is_new: bool) -> None:
+		"""The hooks Frappe runs once the row is stored, in its own order.
+
+		``after_insert`` fires on a new row, then ``on_update`` on both an insert
+		and an update — which is why a controller may project from ``on_update``
+		and still cover the creation. They run *after* the store, so a save the
+		double refuses (``validate`` or the mandatory check) reaches neither, and
+		a projection hidden there stays unwritten.
+		"""
+
+		hooks = ("after_insert", "on_update") if is_new else ("on_update",)
+		for hook in hooks:
+			method = getattr(doc, hook, None)
+			if method is not None:
+				method()
 
 	def record_version(self, row, meta) -> None:
 		"""Mirror the ``Version`` payload Frappe writes when ``track_changes`` is on.
