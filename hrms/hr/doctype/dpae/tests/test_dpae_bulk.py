@@ -1,0 +1,407 @@
+# License: GNU General Public License v3. See license.txt
+
+"""The bulk creation action: what the buttons ask, and what the server does.
+
+``bench`` is not installed on this forge, so this suite replays the offline
+harness of the DocType (:mod:`dpae_doctype_harness`), from the repository root:
+
+    python3 -m unittest discover -s hrms/hr/doctype/dpae/tests -p 'test_*.py'
+
+Covered, as the contract requires: the two selectors and their precedence, the
+inclusive ISO bounds of a period, the duplicates and the ineligible lines, a
+refused insertion that leaves no declaration behind, the drafts-only rule, the
+bounded answer, the HR gate and the two form assets — the Timesheet button and
+the ``Sales Order HR`` period button.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import dpae_bulk_support as support
+import dpae_doctype_harness as harness
+
+STORE = support.STORE
+BULK = support.BULK
+CONTROLLER = STORE.controller
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(TESTS_DIR)))))
+FORM_ASSET = os.path.join(REPO_ROOT, "hrms", "public", "js", "erpnext", "timesheet.js")
+REPORT_ASSET = os.path.join(REPO_ROOT, "hrms", "hr", "report", "sales_order_hr", "sales_order_hr.js")
+
+
+def forbidden(*args, **kwargs):
+	raise AssertionError("network access attempted by the DPAE bulk endpoints")
+
+
+class BulkTestCase(unittest.TestCase):
+	"""Common setup: fictive fixtures, no network, HR Manager by default."""
+
+	def setUp(self):
+		harness.reset()
+		self.store = STORE
+		self.bulk = BULK
+		self.controller = CONTROLLER
+		self._socket = socket.socket
+		self._getaddrinfo = socket.getaddrinfo
+		socket.socket = forbidden
+		socket.getaddrinfo = forbidden
+
+	def tearDown(self):
+		socket.socket = self._socket
+		socket.getaddrinfo = self._getaddrinfo
+		self.bulk.clear_deposit_transport()
+		harness.reset()
+
+	def act_as(self, *roles):
+		self.store.session_roles = set(roles)
+
+	def sheet(self, name=harness.TIMESHEET):
+		return self.store.tables["Timesheet"][name]
+
+	def line(self, name=harness.DETAIL):
+		return self.store.tables["Timesheet Detail"][name]
+
+	def declarations(self):
+		return self.store.tables[harness.DPAE_DOCTYPE]
+
+	def add_line(self, name, parent=harness.TIMESHEET, from_time=None, sales_order=None):
+		self.store.tables["Timesheet Detail"][name] = {
+			"doctype": "Timesheet Detail",
+			"name": name,
+			"parent": parent,
+			"parenttype": "Timesheet",
+			"parentfield": "time_logs",
+			"sales_order": sales_order,
+			"from_time": from_time or f"{harness.START_DATE} 09:00:00",
+			"to_time": f"{harness.START_DATE} 11:00:00",
+			"hours": 2.0,
+		}
+
+	def asset(self, path):
+		with open(path, encoding="utf-8") as handle:
+			return handle.read()
+
+
+class SelectorTest(BulkTestCase):
+	"""At least one selector, and an explicit Timesheet wins over a period."""
+
+	def test_at_least_one_selector_is_required(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch()
+		self.assertIn("start_date", str(raised.exception))
+		self.assertEqual(self.declarations(), {})
+
+	def test_an_explicit_timesheet_wins_over_a_period(self):
+		self.sheet(harness.OTHER_TIMESHEET)["start_date"] = "2027-03-01"
+		result = self.bulk.create_dpae_batch(
+			timesheet=harness.TIMESHEET, start_date="2027-03-01", end_date="2027-03-01"
+		)
+		self.assertEqual([row["timesheet_detail"] for row in result["created"]], [harness.DETAIL])
+
+	def test_an_unknown_timesheet_is_refused(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch(timesheet="TS-INCONNUE")
+		self.assertIn("timesheet", str(raised.exception))
+
+	def test_a_cancelled_timesheet_is_refused_as_a_selector(self):
+		self.sheet()["docstatus"] = 2
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertIn("annulée", str(raised.exception))
+		self.assertEqual(self.declarations(), {})
+
+
+class PeriodTest(BulkTestCase):
+	"""Two inclusive ISO bounds, applied to the dates of the Timesheets."""
+
+	def test_the_period_selects_only_the_sheets_it_covers(self):
+		self.sheet(harness.OTHER_TIMESHEET)["start_date"] = "2027-03-01"
+		result = self.bulk.create_dpae_batch(start_date="2026-12-01", end_date="2026-12-31")
+		self.assertEqual([row["timesheet_detail"] for row in result["created"]], [harness.DETAIL])
+
+	def test_the_start_bound_is_inclusive(self):
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date="2026-12-31")
+		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["created"]])
+
+	def test_the_end_bound_is_inclusive(self):
+		result = self.bulk.create_dpae_batch(start_date="2026-11-01", end_date=harness.START_DATE)
+		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["created"]])
+
+	def test_a_sheet_without_end_date_counts_as_its_start_day(self):
+		self.assertIsNone(self.sheet().get("end_date"))
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["created"]])
+
+	def test_a_sheet_whose_window_ends_before_the_period_is_not_selected(self):
+		self.sheet()["start_date"] = "2026-11-01"
+		self.sheet()["end_date"] = "2026-11-30"
+		self.sheet(harness.OTHER_TIMESHEET)["start_date"] = "2027-03-01"
+		result = self.bulk.create_dpae_batch(start_date="2026-12-01", end_date="2026-12-31")
+		self.assertEqual(result["created"], [])
+
+	def test_a_single_bound_is_refused(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch(start_date="2026-12-01")
+		self.assertIn("start_date", str(raised.exception))
+
+	def test_a_date_that_is_not_iso_is_refused(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch(start_date="01/12/2026", end_date="2026-12-31")
+		self.assertIn("ISO", str(raised.exception))
+
+	def test_an_impossible_date_is_refused(self):
+		with self.assertRaises(harness.ValidationError):
+			self.bulk.create_dpae_batch(start_date="2026-13-01", end_date="2026-12-31")
+
+	def test_an_inverted_period_is_refused(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch(start_date="2026-12-31", end_date="2026-12-01")
+		self.assertIn("postérieure", str(raised.exception))
+
+	def test_a_period_over_the_bound_is_refused(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.bulk.create_dpae_batch(start_date="2026-01-01", end_date="2027-01-03")
+		self.assertIn("dépasse", str(raised.exception))
+		self.assertEqual(self.declarations(), {})
+
+	def test_the_period_reports_the_lines_of_a_cancelled_sheet(self):
+		self.sheet()["docstatus"] = 2
+		self.sheet(harness.OTHER_TIMESHEET)["start_date"] = "2027-03-01"
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertEqual(result["created"], [])
+		self.assertIn(harness.DETAIL, [row["timesheet_detail"] for row in result["skipped"]])
+		self.assertIn("annulée", result["skipped"][0]["reason"])
+
+
+class DuplicateTest(BulkTestCase):
+	"""A covered line is skipped, and its declaration is left as it is."""
+
+	def test_a_covered_line_is_skipped_with_its_declaration(self):
+		existing = self.controller.create_from_timesheet_detail(harness.DETAIL)
+		result = self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(result["created"], [])
+		self.assertEqual(len(result["skipped"]), 1)
+		self.assertEqual(result["skipped"][0]["dpae"], existing.name)
+		self.assertIn(existing.name, result["skipped"][0]["reason"])
+
+	def test_a_covered_line_keeps_the_status_of_its_declaration(self):
+		existing = self.controller.create_from_timesheet_detail(harness.DETAIL)
+		self.declarations()[existing.name]["status"] = "Test"
+		self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(self.declarations()[existing.name]["status"], "Test")
+		self.assertEqual(len(self.declarations()), 1)
+
+	def test_a_covered_line_does_not_stop_the_others(self):
+		self.controller.create_from_timesheet_detail(harness.DETAIL)
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertEqual([row["timesheet_detail"] for row in result["created"]], [harness.OTHER_DETAIL])
+		self.assertEqual([row["timesheet_detail"] for row in result["skipped"]], [harness.DETAIL])
+		self.assertEqual(result["errors"], [])
+
+
+class EligibilityTest(BulkTestCase):
+	"""Lines without an employee or without a company are reported, not declared."""
+
+	def test_a_sheet_without_employee_reports_an_error(self):
+		self.sheet()["employee"] = None
+		self.sheet(harness.OTHER_TIMESHEET)["start_date"] = "2027-03-01"
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertEqual(result["created"], [])
+		self.assertIn("salarié", result["errors"][0]["reason"])
+		self.assertEqual(result["errors"][0]["timesheet_detail"], harness.DETAIL)
+
+	def test_a_sheet_without_company_reports_an_error(self):
+		self.sheet()["company"] = None
+		result = self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(result["created"], [])
+		self.assertIn("société", result["errors"][0]["reason"])
+
+	def test_an_ineligible_line_does_not_stop_the_others(self):
+		self.sheet()["employee"] = None
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertEqual([row["timesheet_detail"] for row in result["created"]], [harness.OTHER_DETAIL])
+		self.assertEqual(result["errors"][0]["timesheet_detail"], harness.DETAIL)
+
+
+class InsertionRefusedTest(BulkTestCase):
+	"""One savepoint per line: a refused insertion leaves no declaration behind."""
+
+	def test_a_refused_insertion_is_rolled_back_and_the_others_continue(self):
+		real = self.bulk.create_from_timesheet_detail
+
+		def refuse(detail):
+			if detail == harness.OTHER_DETAIL:
+				# A declaration is written and then refused: the savepoint of the
+				# line has to take that row — and the projection it wrote — back.
+				real(detail)
+				raise harness.ValidationError("Champ « siret » : établissement requis")
+			return real(detail)
+
+		self.bulk.create_from_timesheet_detail = refuse
+		self.addCleanup(setattr, self.bulk, "create_from_timesheet_detail", real)
+
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+
+		self.assertEqual([row["timesheet_detail"] for row in result["created"]], [harness.DETAIL])
+		self.assertEqual(len(result["errors"]), 1)
+		self.assertEqual(result["errors"][0]["timesheet_detail"], harness.OTHER_DETAIL)
+		self.assertIn("siret", result["errors"][0]["reason"])
+		# No residual declaration, no residual projection, one rollback recorded.
+		self.assertEqual(len(self.declarations()), 1)
+		self.assertNotIn("status", self.line(harness.OTHER_DETAIL))
+		self.assertIn(self.bulk.CREATE_SAVEPOINT, self.store.rollbacks)
+
+	def test_a_successful_line_releases_its_savepoint(self):
+		self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertIn(self.bulk.CREATE_SAVEPOINT, self.store.released_savepoints)
+		self.assertNotIn(self.bulk.CREATE_SAVEPOINT, self.store.rollbacks)
+
+
+class DraftOnlyTest(BulkTestCase):
+	"""Every declaration created here is a draft, and no status moves."""
+
+	def test_the_created_declarations_are_drafts(self):
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		self.assertEqual(len(result["created"]), 2)
+		for row in result["created"]:
+			self.assertEqual(row["status"], "Brouillon")
+			self.assertEqual(self.declarations()[row["dpae"]]["status"], "Brouillon")
+
+	def test_no_other_status_is_ever_written(self):
+		self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		statuses = {row["status"] for row in self.declarations().values()}
+		self.assertEqual(statuses, {"Brouillon"})
+
+	def test_the_status_of_the_sheet_is_untouched(self):
+		self.sheet()["status"] = "Sent"
+		self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(self.sheet()["status"], "Sent")
+
+	def test_the_line_status_stays_the_one_of_its_sheet(self):
+		self.sheet()["status"] = "Sent"
+		self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(self.line()["status"], "Sent")
+		self.assertNotIn("Declared", json.dumps(list(self.line().values())))
+
+
+class BoundedResultTest(BulkTestCase):
+	"""The answer is exactly three bounded lists, with no secret in them."""
+
+	def test_the_answer_carries_the_three_expected_lists(self):
+		result = self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(set(result), {"created", "skipped", "errors"})
+		self.assertIsInstance(result["created"], list)
+
+	def test_the_creation_is_bounded(self):
+		for index in range(205):
+			self.add_line(f"dpae-line-bulk-{index:04d}")
+		result = self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		handled = len(result["created"]) + len(result["skipped"]) + len(result["errors"])
+		self.assertEqual(handled, self.bulk.MAX_BATCH_LINES)
+		self.assertLessEqual(len(result["created"]), self.bulk.MAX_BATCH_LINES)
+
+	def test_the_answer_carries_no_secret_and_no_flow(self):
+		result = self.bulk.create_dpae_batch(start_date=harness.START_DATE, end_date=harness.START_DATE)
+		payload = json.dumps(result, ensure_ascii=False)
+		for secret in (
+			harness.FICTIVE_NIR,
+			harness.FICTIVE_NIR_KEY,
+			harness.FICTIVE_PASSWORD,
+			"<FR_DUE_Upload",
+		):
+			with self.subTest(secret=secret):
+				self.assertNotIn(secret, payload)
+		for word in ("nir", "motdepasse", "password", "token", "jeton"):
+			self.assertNotIn(word, payload.lower())
+
+
+class PermissionTest(BulkTestCase):
+	"""The batch creation is HR only, and the endpoint is whitelisted."""
+
+	def test_hr_user_and_hr_manager_may_create(self):
+		for role in ("HR User", "HR Manager"):
+			with self.subTest(role=role):
+				harness.reset()
+				self.act_as(role)
+				result = self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+				self.assertEqual(len(result["created"]), 1)
+
+	def test_other_roles_are_refused(self):
+		self.act_as("Employee")
+		with self.assertRaises(harness.PermissionError):
+			self.bulk.create_dpae_batch(timesheet=harness.TIMESHEET)
+		self.assertEqual(self.declarations(), {})
+
+	def test_the_endpoint_is_whitelisted(self):
+		self.assertTrue(getattr(self.bulk.create_dpae_batch, "whitelisted", False))
+
+
+class TimesheetFormAssetTest(BulkTestCase):
+	"""The Timesheet button: HR only, one call, counters, then a reload."""
+
+	def test_the_sheet_button_calls_the_batch_endpoint(self):
+		source = self.asset(FORM_ASSET)
+		self.assertIn("Créer les DPAE de la feuille", source)
+		self.assertIn("hrms.hr.doctype.dpae.batch.create_dpae_batch", source)
+		self.assertIn("args: { timesheet: frm.doc.name }", source)
+
+	def test_the_sheet_button_stays_behind_the_hr_gate(self):
+		source = self.asset(FORM_ASSET)
+		self.assertIn("has_dpae_role() && frm.doc.docstatus < 2", source)
+
+	def test_the_sheet_button_shows_counters_and_motifs_then_reloads(self):
+		source = self.asset(FORM_ASSET)
+		self.assertIn("Créés : {0} · ignorés : {1} · refusés : {2}", source)
+		self.assertIn("row.reason", source)
+		self.assertIn("frm.reload_doc()", source)
+
+	def test_the_sheet_button_escapes_what_it_prints(self):
+		self.assertIn("frappe.utils.escape_html", self.asset(FORM_ASSET))
+
+	def test_the_form_asset_names_no_secret(self):
+		source = self.asset(FORM_ASSET).lower()
+		for word in ("nir", "password", "mot de passe", "motdepasse", "token", "jeton"):
+			with self.subTest(word=word):
+				self.assertNotIn(word, source)
+		self.assertNotIn("console.log", self.asset(FORM_ASSET))
+
+
+class ReportAssetTest(BulkTestCase):
+	"""The report button: HR only, the report period, counters, then a refresh."""
+
+	def test_the_report_offers_a_period_creation(self):
+		source = self.asset(REPORT_ASSET)
+		self.assertIn("onload: function (report)", source)
+		self.assertIn("add_inner_button", source)
+		self.assertIn("Créer les DPAE de la période", source)
+
+	def test_the_report_sends_its_own_date_filters(self):
+		source = self.asset(REPORT_ASSET)
+		self.assertIn("report.get_values()", source)
+		self.assertIn("args: { start_date: start, end_date: end }", source)
+
+	def test_the_report_states_which_dates_the_period_covers(self):
+		self.assertIn("dates des feuilles de temps", self.asset(REPORT_ASSET))
+
+	def test_the_report_action_is_gated_on_hr_roles(self):
+		source = self.asset(REPORT_ASSET)
+		self.assertIn("has_dpae_role()", source)
+		self.assertIn("DPAE_ROLES", source)
+
+	def test_the_report_asset_names_no_secret(self):
+		source = self.asset(REPORT_ASSET).lower()
+		for word in ("nir", "password", "mot de passe", "motdepasse", "token", "jeton"):
+			with self.subTest(word=word):
+				self.assertNotIn(word, source)
+
+
+if __name__ == "__main__":
+	unittest.main()

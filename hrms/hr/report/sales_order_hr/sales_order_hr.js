@@ -55,6 +55,54 @@ window.hrms.create_dpae_from_line = function (timesheet_detail) {
 	});
 };
 
+window.hrms.create_dpae_period = function (start, end, report) {
+	// The period is the one of the report filters and it selects the dates of the
+	// Timesheets (start_date/end_date), not the dates of their lines.
+	if (!start || !end) {
+		frappe.msgprint(
+			__("Renseignez les dates de début et de fin du rapport : la période porte sur les dates des feuilles de temps.")
+		);
+		return;
+	}
+	frappe.call({
+		method: "hrms.hr.doctype.dpae.batch.create_dpae_batch",
+		args: { start_date: start, end_date: end },
+		freeze: true,
+		callback: (r) => {
+			if (r.exc || !r.message) {
+				// The server already showed the refusal: offer nothing on top of it.
+				return;
+			}
+			window.hrms.show_dpae_batch(__("DPAE de la période"), r.message);
+			if (report && report.refresh) {
+				// The declarations changed: refresh so the new statuses show.
+				report.refresh();
+			}
+		},
+	});
+};
+
+window.hrms.show_dpae_batch = function (title, message) {
+	// Counters and motifs only: the server sends no identifier of its own.
+	const created = (message.created || []).length;
+	const skipped = (message.skipped || []).length;
+	const errors = (message.errors || []).length;
+	const lines = [...(message.created || []), ...(message.skipped || []), ...(message.errors || [])]
+		.map((row) => {
+			const label = dpae_text(row.timesheet_detail || row.dpae || "");
+			const motif = dpae_text(row.reason || row.dpae || "");
+			return `<li>${label} — ${motif}</li>`;
+		})
+		.join("");
+	frappe.msgprint({
+		title: title,
+		indicator: errors ? "orange" : "green",
+		message:
+			__("Créés : {0} · ignorés : {1} · refusés : {2}", [created, skipped, errors]) +
+			(lines ? `<ul>${lines}</ul>` : ""),
+	});
+};
+
 frappe.query_reports["Sales Order HR"] = {
 	"filters": [
 		{
@@ -94,6 +142,17 @@ frappe.query_reports["Sales Order HR"] = {
 			}
 		},
 	],
+	onload: function (report) {
+		// HR only: the report is also open to sales and accounts roles, which must
+		// not learn that a payroll declaration exists.
+		if (!has_dpae_role()) {
+			return;
+		}
+		report.page.add_inner_button(__("Créer les DPAE de la période"), () => {
+			const values = report.get_values();
+			window.hrms.create_dpae_period(values.start, values.end, report);
+		});
+	},
 	formatter:function (value, row, column, data, default_formatter) {
 		value = default_formatter(value, row, column, data);
 

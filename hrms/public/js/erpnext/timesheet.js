@@ -10,6 +10,10 @@ function has_dpae_role() {
 	return !!frappe.user.has_role(DPAE_ROLES);
 }
 
+function dpae_text(value) {
+	return frappe.utils.escape_html(value == null ? "" : String(value));
+}
+
 function dpae_line_label(row) {
 	const parts = [row.activity_type, row.from_time, row.to_time].filter(Boolean);
 	return parts.length ? parts.join(" · ") : row.name;
@@ -75,6 +79,46 @@ function choose_dpae_line(frm) {
 	});
 }
 
+function create_dpae_sheet_batch(frm) {
+	// The whole sheet, in one server call: the endpoint selects its own eligible
+	// lines, skips the ones already covered and answers one motif per refusal.
+	frappe.call({
+		method: "hrms.hr.doctype.dpae.batch.create_dpae_batch",
+		args: { timesheet: frm.doc.name },
+		freeze: true,
+		callback: (r) => {
+			if (r.exc || !r.message) {
+				// The server already showed the refusal: offer nothing on top of it.
+				return;
+			}
+			show_dpae_batch(__("DPAE de la feuille"), r.message);
+			// The declarations changed: reload so the line statuses show.
+			frm.reload_doc();
+		},
+	});
+}
+
+function show_dpae_batch(title, message) {
+	// Counters and motifs only: the server sends no identifier of its own.
+	const created = (message.created || []).length;
+	const skipped = (message.skipped || []).length;
+	const errors = (message.errors || []).length;
+	const lines = [...(message.created || []), ...(message.skipped || []), ...(message.errors || [])]
+		.map((row) => {
+			const label = dpae_text(row.timesheet_detail || row.dpae || "");
+			const motif = dpae_text(row.reason || row.dpae || "");
+			return `<li>${label} — ${motif}</li>`;
+		})
+		.join("");
+	frappe.msgprint({
+		title: title,
+		indicator: errors ? "orange" : "green",
+		message:
+			__("Créés : {0} · ignorés : {1} · refusés : {2}", [created, skipped, errors]) +
+			(lines ? `<ul>${lines}</ul>` : ""),
+	});
+}
+
 frappe.ui.form.on("Timesheet", {
 	refresh(frm) {
 		if (frm.doc.docstatus === 1 && frappe.model.can_create("Salary Slip")) {
@@ -89,6 +133,11 @@ frappe.ui.form.on("Timesheet", {
 			frm.add_custom_button(
 				__("Brouillon DPAE"),
 				() => choose_dpae_line(frm),
+				__("Créer")
+			);
+			frm.add_custom_button(
+				__("Créer les DPAE de la feuille"),
+				() => create_dpae_sheet_batch(frm),
 				__("Créer")
 			);
 		}
