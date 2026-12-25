@@ -25,7 +25,8 @@ HR_ROLES = ("HR User", "HR Manager")
 DECLARATION_COLUMNS = ("name", "timesheet_detail", "status")
 
 #: Statuses a declaration may carry, as displayed by the report and the form.
-DECLARATION_STATUSES = ("Brouillon", "Validé", "Test")
+#: ``Déclaré`` is displayed as is and is never produced by this projection.
+DECLARATION_STATUSES = ("Brouillon", "Validé", "Test", "Déclaré")
 
 
 def is_hr_user() -> bool:

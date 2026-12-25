@@ -6,11 +6,14 @@ The parcours this DocType implements, and nothing beyond it:
 
 1. :func:`create_from_timesheet_detail` creates a draft from one ``Timesheet
    Detail`` line. Only values that are really read are prefilled: the identity
-   and the sex carried by ``Employee``, the date and time of the line, and the
-   links (``timesheet``, ``employee``, ``sales_order``, ``company``). The NIR and
-   its key, the birth town and department, the employer address, the occupational
-   health service and the unconfirmed vocabulary (``nature_code``) stay empty:
-   HR fills them, nothing is deduced.
+   and the sex carried by ``Employee``, the date and time of the line, the links
+   (``timesheet``, ``employee``, ``sales_order``, ``company``) and, when the
+   company has exactly one active establishment, that establishment and its
+   non-secret employer data (:func:`apply_etablissement_defaults`). Several
+   active establishments mean an HR choice, so the link stays empty. The NIR and
+   its key, the birth town and department, the occupational health service and
+   the unconfirmed vocabulary (``nature_code``) stay empty: HR fills them,
+   nothing is deduced.
 2. ``validate`` checks the coherence of the links, the uniqueness of
    ``timesheet_detail``, then calls :func:`hrms.hr.dpae.validate_dues` with the
    declaration date carried by the document — never a hidden ``date.today()``.
@@ -21,11 +24,18 @@ The parcours this DocType implements, and nothing beyond it:
    report.
 
 The document is not submittable and its status stops at
-``Brouillon``/``Validé``/``Test``: no "deposited" or "real" state exists, and no
-URSSAF deposit is implemented here. The subscriber-account identifiers are not
-fields of this DocType: :func:`load_config_from_environment` reads them from the
-environment (or from a secret manager that feeds the environment), and nothing
-else does.
+``Brouillon``/``Validé``/``Test``/``Déclaré``. ``Déclaré`` is reserved for the
+future deposit-confirmation workflow: no draft, no HR validation, no test flow and
+no whitelisted method produces it, and :func:`sync_timesheet_declared_status` only
+mirrors an existing declaration on the parent ``Timesheet``. No "deposited" or
+"real" state exists, and no URSSAF deposit is implemented here.
+
+The subscriber account is not carried by this DocType: it lives on
+``Etablissement``, one SIRET per establishment, the password in a ``Password``
+field at ``permlevel: 1``. :func:`load_config_from_etablissement` reads it
+server-side for HR Manager and System Manager and never returns the secret;
+:func:`load_config_from_environment` is kept for offline tests only and is not the
+production path.
 
 A draft is allowed to be **incomplete**. Criterion 3 requires
 ``create_from_timesheet_detail`` to return the created draft, and the prefilled
@@ -49,6 +59,7 @@ from frappe.model.document import Document
 from frappe.utils import get_datetime, getdate, nowdate
 
 from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
+from hrms.hr.doctype.etablissement.etablissement import PREFILL_FIELDS
 from hrms.hr.dpae.config import DpaeConfig
 from hrms.hr.dpae.constants import MODE_TEST, SERVICE_DIRECT, XML_ENCODING
 from hrms.hr.dpae.errors import DpaeConfigError, DpaeValidationError
@@ -59,7 +70,17 @@ from hrms.hr.dpae.xml_builder import build_dpae_xml
 STATUS_DRAFT = "Brouillon"
 STATUS_VALIDATED = "Validé"
 STATUS_TEST = "Test"
-STATUSES = (STATUS_DRAFT, STATUS_VALIDATED, STATUS_TEST)
+#: Produced only by the future deposit-confirmation workflow: no draft, no HR
+#: validation and no test flow may set it, and no whitelisted method offers it.
+STATUS_DECLARED = "Déclaré"
+STATUSES = (STATUS_DRAFT, STATUS_VALIDATED, STATUS_TEST, STATUS_DECLARED)
+
+#: Roles allowed to build the URSSAF configuration from an establishment. The
+#: secret is used server-side and never travels back to the caller.
+CONFIG_ROLES = ("HR Manager", "System Manager")
+
+#: The one Timesheet status :func:`sync_timesheet_declared_status` may write.
+TIMESHEET_DECLARED_STATUS = "Declared"
 
 #: ``Employee.gender`` -> DSN sex code (``1`` male, ``2`` female). The labels are
 #: the ones of the standard ``Gender`` records. Any other value leaves
@@ -163,6 +184,7 @@ class DPAE(Document):
 		self.validate_status()
 		self.validate_links()
 		self.validate_unique_timesheet_detail()
+		self.validate_etablissement()
 		self.validate_declaration()
 
 	def validate_status(self):
@@ -173,6 +195,21 @@ class DPAE(Document):
 					self.status or "", ", ".join(STATUSES)
 				),
 			)
+		if self.status == STATUS_DECLARED and self.stored_status() != STATUS_DECLARED:
+			# ``Déclaré`` exists in the vocabulary but a save never produces it:
+			# the deposit-confirmation workflow will write it once a real
+			# declaration is confirmed, and nothing else may.
+			_throw(
+				"status",
+				_("le statut Déclaré est réservé au workflow de confirmation de dépôt"),
+			)
+
+	def stored_status(self):
+		"""Status the document already carries in the database, if it exists."""
+
+		if not self.name:
+			return None
+		return frappe.db.get_value("DPAE", self.name, "status")
 
 	def validate_links(self):
 		"""Refuse a declaration whose links do not describe the same line."""
@@ -269,6 +306,37 @@ class DPAE(Document):
 			return
 		_throw_issues(issues)
 
+	def validate_etablissement(self, required: bool = False):
+		"""The linked establishment must exist, be active and match the company.
+
+		A draft may leave the link empty — HR picks the establishment while the
+		declaration is being filled in. A declaration HR moves to ``Validé`` and
+		every attempt to render a flow must carry one (``required=True``), and the
+		establishment must then be active and belong to the document's company:
+		neither the company nor the SIRET is ever guessed.
+		"""
+
+		if not self.etablissement:
+			if required or self.status != STATUS_DRAFT:
+				_throw(
+					"etablissement",
+					_("un établissement actif de la société est requis pour déclarer"),
+				)
+			return
+
+		row = frappe.db.get_value("Etablissement", self.etablissement, ["company", "active"], as_dict=True)
+		if not row:
+			_throw("etablissement", _("l'établissement {0} n'existe pas").format(self.etablissement))
+		if not row.get("active"):
+			_throw("etablissement", _("l'établissement {0} est inactif").format(self.etablissement))
+		if self.company and row.get("company") and row.get("company") != self.company:
+			_throw(
+				"etablissement",
+				_("l'établissement {0} appartient à la société {1}, pas à {2}").format(
+					self.etablissement, row.get("company"), self.company
+				),
+			)
+
 	def declared_date(self) -> str:
 		"""Declaration date of the document, never an implicit ``today``."""
 
@@ -316,15 +384,56 @@ class DPAE(Document):
 
 		The socle validates again and its issues are re-raised with the Frappe
 		fieldname in front, so an incomplete declaration cannot produce a flow
-		claiming to be a deposition.
+		claiming to be a deposition. A flow always names its establishment: the
+		link must be set, active and coherent with the company whatever the status
+		is, so an unattached draft is refused here and not only on ``Validé``.
 		"""
 
+		self.validate_etablissement(required=True)
 		try:
 			payload = build_dpae_xml(self.dpae_dues(), MODE_TEST, declared_on=self.declared_date())
 		except DpaeValidationError as exc:
 			_throw_issues(exc.issues)
 			raise
 		return payload.decode(XML_ENCODING)
+
+
+def active_etablissements(company: str):
+	"""Active establishments of ``company``, read for their non-secret data only.
+
+	Two rows are enough to tell "exactly one" from "several": the caller never
+	needs the full list, and a password is not in the field list.
+	"""
+
+	if not company:
+		return []
+	return (
+		frappe.db.get_all(
+			"Etablissement",
+			filters={"company": company, "active": 1},
+			fields=["name", *PREFILL_FIELDS],
+			limit_page_length=2,
+		)
+		or []
+	)
+
+
+def apply_etablissement_defaults(doc) -> None:
+	"""Prefill ``doc`` from the single active establishment of its company.
+
+	One match: the establishment and its non-secret employer data are copied, so
+	HR does not retype a SIRET that SIRET-uniqueness already pins. Zero or several
+	matches: nothing is copied and the link stays empty — picking one among
+	several SIRETs is an HR decision, never a guess.
+	"""
+
+	rows = active_etablissements(doc.company)
+	if len(rows) != 1:
+		return
+	row = rows[0]
+	doc.etablissement = row.get("name")
+	for fieldname in PREFILL_FIELDS:
+		setattr(doc, fieldname, row.get(fieldname))
 
 
 @frappe.whitelist()
@@ -394,6 +503,10 @@ def create_from_timesheet_detail(timesheet_detail: str, timesheet: str | None = 
 	doc.sales_order = detail.sales_order
 	doc.status = STATUS_DRAFT
 	doc.declared_on = nowdate()
+
+	# The establishment and its employer data, when the company has exactly one
+	# active one. Several SIRETs mean an HR choice: the link stays empty.
+	apply_etablissement_defaults(doc)
 
 	# Identity and sex, as Employee really carries them. An unknown gender leaves
 	# the sex code empty rather than picking one.
@@ -468,10 +581,12 @@ def generate_test_xml(name: str) -> str:
 def load_config_from_environment(environment=None) -> DpaeConfig:
 	"""Build the subscriber-account configuration from the environment only.
 
-	Used by the deposit flow, never by a save: the five authentication values
-	live in ``DPAE_SIRET``, ``DPAE_NOM``, ``DPAE_PRENOM``, ``DPAE_MOTDEPASSE`` and
-	``DPAE_SERVICE``, filled from a secret manager. A missing variable is reported
-	by name, without echoing any other value.
+	Offline and test path, never the production one: in production the account of
+	a declaration is the one of its establishment, read through
+	:func:`load_config_from_etablissement`. The five authentication values live in
+	``DPAE_SIRET``, ``DPAE_NOM``, ``DPAE_PRENOM``, ``DPAE_MOTDEPASSE`` and
+	``DPAE_SERVICE``. A missing variable is reported by name, without echoing any
+	other value.
 	"""
 
 	env = os.environ if environment is None else environment
@@ -487,3 +602,81 @@ def load_config_from_environment(environment=None) -> DpaeConfig:
 		motdepasse=values["DPAE_MOTDEPASSE"],
 		service=(env.get(SERVICE_ENV_VAR) or SERVICE_DIRECT).strip(),
 	)
+
+def load_config_from_etablissement(etablissement: str) -> DpaeConfig:
+	"""Build the subscriber configuration of an establishment, server-side only.
+
+	HR Manager and System Manager only, checked here and not only in the form: the
+	password is read with ``doc.get_password("motdepasse")`` and stays inside the
+	returned :class:`~hrms.hr.dpae.config.DpaeConfig`, whose ``repr`` hides it.
+	The function is deliberately **not** whitelisted, so the secret never reaches
+	a response, a report, a message or a log — the desk asks for a declaration, not
+	for an account.
+	"""
+
+	frappe.only_for(CONFIG_ROLES)
+	if not etablissement:
+		_throw("etablissement", _("un établissement est requis"))
+
+	doc = frappe.get_doc("Etablissement", etablissement)
+	frappe.has_permission("Etablissement", "read", doc=doc, throw=True)
+
+	motdepasse = doc.get_password("motdepasse", raise_exception=False)
+	if not motdepasse:
+		raise DpaeConfigError(f"no motdepasse set on Etablissement {doc.name}")
+
+	return DpaeConfig(
+		siret=doc.siret,
+		nom=doc.nom,
+		prenom=doc.prenom,
+		motdepasse=motdepasse,
+		service=(doc.service or SERVICE_DIRECT).strip(),
+	)
+
+
+def sync_timesheet_declared_status(timesheet: str) -> str:
+	"""Move the parent ``Timesheet`` to ``Declared`` once every line is declared.
+
+	Internal transition, not whitelisted: the desk cannot ask for it, and the DPAE
+	status is only *read* here. A declaration becomes ``Déclaré`` through the
+	future deposit-confirmation workflow, so this function never writes a
+	declaration status; it only reflects the state of the lines on their parent.
+
+	The parent status changes only when **every** ``time_logs`` line carries a
+	``Déclaré`` DPAE. A line without a declaration, a draft, a ``Validé`` or a
+	``Test`` declaration leaves the parent untouched: partial coverage is not a
+	declaration. Returns the resulting Timesheet status.
+	"""
+
+	if not timesheet:
+		_throw("timesheet", _("une feuille de temps est requise"))
+	if not frappe.db.exists("Timesheet", timesheet):
+		_throw("timesheet", _("la feuille de temps {0} n'existe pas").format(timesheet))
+
+	current = frappe.db.get_value("Timesheet", timesheet, "status")
+	lines = (
+		frappe.db.get_all(
+			"Timesheet Detail",
+			filters={"parent": timesheet, "parenttype": "Timesheet"},
+			fields=["name"],
+		)
+		or []
+	)
+	line_names = [row.get("name") for row in lines if row.get("name")]
+	if not line_names:
+		return current
+
+	rows = (
+		frappe.db.get_all(
+			"DPAE",
+			filters={"timesheet_detail": ["in", line_names]},
+			fields=["timesheet_detail", "status"],
+		)
+		or []
+	)
+	statuses = {row.get("timesheet_detail"): row.get("status") for row in rows}
+	if any(statuses.get(name) != STATUS_DECLARED for name in line_names):
+		return current
+
+	frappe.db.set_value("Timesheet", timesheet, "status", TIMESHEET_DECLARED_STATUS)
+	return TIMESHEET_DECLARED_STATUS

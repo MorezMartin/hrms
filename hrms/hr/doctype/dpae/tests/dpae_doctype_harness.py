@@ -1,24 +1,28 @@
 # License: GNU General Public License v3. See license.txt
 
-"""Offline harness for the ``DPAE`` DocType.
+"""Offline harness for the ``DPAE`` and ``Etablissement`` DocTypes.
 
 ``bench`` is not installed on this forge, so the suite is replayed with a Python
 harness (contract criterion 8): Frappe is replaced by an in-memory double and the
-controller is loaded by file path, exactly as ``hrms/hr/dpae/tests`` already does
-for the socle.
+controllers are loaded by file path, exactly as ``hrms/hr/dpae/tests`` already
+does for the socle.
 
 What the double does and does not do:
 
-* it reads the real ``dpae.json`` for the field list, the ``default`` values and
-  the ``reqd`` flags, so a test cannot pass against a metadata the DocType does
-  not declare;
+* it reads the real ``dpae.json`` and ``etablissement.json`` for the field list,
+  the ``default`` values and the ``reqd`` flags, so a test cannot pass against a
+  metadata the DocTypes do not declare;
 * it applies defaults, then ``validate``, then the mandatory check, then the
   autoname — the order Frappe uses on ``insert``;
 * it stores rows in memory only, with no database, no permission cache and no
   network. ``frappe.db``, ``frappe.throw``, ``frappe.only_for``,
   ``frappe.has_permission``, ``frappe.new_doc``, ``frappe.get_doc`` and
-  ``frappe.logger`` are the only Frappe surfaces the controller may use; an
-  attribute outside that set fails loudly instead of being tolerated.
+  ``frappe.logger`` are the only Frappe surfaces the controllers may use; an
+  attribute outside that set fails loudly instead of being tolerated;
+* it mirrors the Frappe ``Password`` storage: the row keeps the masked
+  placeholder (``*****``) and the value goes to a ``__Auth``-like side table that
+  only ``Document.get_password`` reads. A controller that prints, copies or
+  exports the row therefore cannot leak the secret.
 
 Every fixture value is fictive: a SIRET, an address, an identity and a NIR built
 for the person of the socle fixture (male, born 1970-01-01 in Paris, department
@@ -35,17 +39,38 @@ import os
 import sys
 import types
 
+DPAE_DOCTYPE = "DPAE"
+ETABLISSEMENT_DOCTYPE = "Etablissement"
+
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 DOCTYPE_DIR = os.path.dirname(TESTS_DIR)
+ETABLISSEMENT_DIR = os.path.join(os.path.dirname(DOCTYPE_DIR), "etablissement")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(DOCTYPE_DIR))))
 
-DPAE_DOCTYPE = "DPAE"
-METADATA_PATH = os.path.join(DOCTYPE_DIR, "dpae.json")
-CONTROLLER_PATH = os.path.join(DOCTYPE_DIR, "dpae.py")
-CONTROLLER_MODULE = "dpae_doctype_under_test"
+METADATA_PATHS = {
+	DPAE_DOCTYPE: os.path.join(DOCTYPE_DIR, "dpae.json"),
+	ETABLISSEMENT_DOCTYPE: os.path.join(ETABLISSEMENT_DIR, "etablissement.json"),
+}
+CONTROLLER_PATHS = {
+	DPAE_DOCTYPE: os.path.join(DOCTYPE_DIR, "dpae.py"),
+	ETABLISSEMENT_DOCTYPE: os.path.join(ETABLISSEMENT_DIR, "etablissement.py"),
+}
+CONTROLLER_MODULES = {
+	DPAE_DOCTYPE: "dpae_doctype_under_test",
+	ETABLISSEMENT_DOCTYPE: "etablissement_doctype_under_test",
+}
+
+#: The historical single-DocType entry points stay: ``dpae.json`` and ``dpae.py``.
+METADATA_PATH = METADATA_PATHS[DPAE_DOCTYPE]
+CONTROLLER_PATH = CONTROLLER_PATHS[DPAE_DOCTYPE]
+CONTROLLER_MODULE = CONTROLLER_MODULES[DPAE_DOCTYPE]
+
+#: The masked value a Frappe ``Password`` field carries in its row.
+MASKED_PASSWORD = "*****"
 
 # --- Fictive fixtures --------------------------------------------------------
 COMPANY = "_Test Company DPAE"
+OTHER_COMPANY = "_Other Company DPAE"
 EMPLOYEE = "HR-EMP-DPAE-0001"
 EMPLOYEE_NAME = "Jean Dupont"
 OTHER_EMPLOYEE = "HR-EMP-DPAE-0002"
@@ -56,6 +81,11 @@ OTHER_DETAIL = "dpae-line-0002"
 SALES_ORDER = "SO-DPAE-0001"
 OTHER_SALES_ORDER = "SO-DPAE-0002"
 
+ETABLISSEMENT = "ETB-FICTIF-0001"
+OTHER_COMPANY_ETABLISSEMENT = "ETB-FICTIF-0002"
+INACTIVE_ETABLISSEMENT = "ETB-FICTIF-0003"
+FICTIVE_PASSWORD = "motdepasse-fictif"
+
 #: Male, born 1970-01 in Paris (department ``75``), INSEE key ``40``.
 FICTIVE_NIR = "1700175000000"
 FICTIVE_NIR_KEY = "40"
@@ -63,8 +93,9 @@ DECLARED_ON = "2026-12-25"
 START_DATE = "2026-12-01"
 START_TIME = "09:00"
 
-#: Every DPAE field HR must fill in for the declaration to be renderable.
-COMPLETE_DECLARATION = {
+#: Non-secret employer data of the active establishment of ``COMPANY``. A DPAE
+#: created from a line of that company prefills exactly these values.
+ETABLISSEMENT_DATA = {
 	"siret": "12345678901234",
 	"ape_code": "6201Z",
 	"urssaf_code": "751",
@@ -72,6 +103,13 @@ COMPLETE_DECLARATION = {
 	"employer_postal_code": "75001",
 	"employer_town": "PARIS",
 	"employer_phone_number": "0102030405",
+}
+
+#: Every DPAE field HR must fill in for the declaration to be renderable. The
+#: employer block is the one of :data:`ETABLISSEMENT_DATA`, so a declaration that
+#: carries the establishment is coherent by construction.
+COMPLETE_DECLARATION = {
+	**ETABLISSEMENT_DATA,
 	"surname": "DUPONT",
 	"christian_name": "JEAN",
 	"sex_code": "1",
@@ -144,8 +182,14 @@ def _get_datetime(value) -> datetime.datetime:
 	raise ValueError(f"cannot read {value!r} as a datetime")
 
 
+def _is_masked(value) -> bool:
+	"""Whether ``value`` is the placeholder a ``Password`` field carries."""
+
+	return bool(value) and "".join(set(str(value))) == "*"
+
+
 class FakeDB:
-	"""The ``frappe.db`` surface the controller is allowed to use."""
+	"""The ``frappe.db`` surface the controllers are allowed to use."""
 
 	def __init__(self, store):
 		self.store = store
@@ -190,6 +234,10 @@ class FakeDB:
 		return [row.get(key) for key in field]
 
 	def exists(self, doctype, filters=None):
+		"""``frappe.db.exists`` accepts a name or a filter dict, as Frappe does."""
+
+		if isinstance(filters, str):
+			return filters if filters in self._rows(doctype) else None
 		for name, row in self._rows(doctype).items():
 			if self._matches(row, filters or {}):
 				return name
@@ -197,9 +245,24 @@ class FakeDB:
 
 	def get_all(self, doctype, filters=None, fields=None, **kwargs):
 		rows = [row for row in self._rows(doctype).values() if self._matches(row, filters or {})]
+		limit = kwargs.get("limit_page_length")
+		if limit:
+			rows = rows[: int(limit)]
 		if fields and fields != ["*"]:
 			return [{key: row.get(key) for key in fields} for row in rows]
 		return rows
+
+	def set_value(self, doctype, name, field, value=None, **kwargs):
+		"""``frappe.db.set_value``: a direct column write, without validation."""
+
+		row = self._rows(doctype).get(name)
+		if row is None:
+			return None
+		if isinstance(field, dict):
+			row.update(field)
+		else:
+			row[field] = value
+		return row
 
 
 class Document:
@@ -211,11 +274,33 @@ class Document:
 			setattr(self, key, value)
 		self.name = getattr(self, "name", None)
 
+	def get(self, fieldname, default=None):
+		return getattr(self, fieldname, default)
+
 	def insert(self, *args, **kwargs):
 		return _ACTIVE_STORE.insert(self)
 
 	def db_insert(self, *args, **kwargs):
 		raise NotImplementedError("the double stores through insert() only")
+
+	def get_password(self, fieldname="password", raise_exception=True):
+		"""``Document.get_password``: the value, else the ``__Auth`` side table.
+
+		The row only ever carries the masked placeholder, exactly as Frappe
+		stores a ``Password`` field, so this method is the single way a
+		controller can reach the secret.
+		"""
+
+		value = getattr(self, fieldname, None)
+		if value and not _is_masked(value):
+			return value
+		doctype = getattr(self, "doctype", None)
+		stored = _ACTIVE_STORE.auth.get((doctype, self.name, fieldname))
+		if stored is not None:
+			return stored
+		if raise_exception:
+			raise DoesNotExistError(f"no {fieldname} stored for {doctype} {self.name}")
+		return None
 
 
 class FakeLogger:
@@ -240,19 +325,47 @@ class FakeLogger:
 
 
 class Store:
-	"""In-memory tables plus the Frappe entry points the controller calls."""
+	"""In-memory tables plus the Frappe entry points the controllers call."""
 
 	def __init__(self, metadata):
-		self.meta = metadata
+		self.metadata = metadata
+		#: The ``DPAE`` metadata, kept under its historical name.
+		self.meta = metadata[DPAE_DOCTYPE]
 		self.tables = {}
+		self.auth = {}
 		self.log_lines = []
 		self.session_roles = {"HR Manager"}
 		self.session = types.SimpleNamespace(user="tester@example.com")
 		self.doctype_classes = {}
 		self._series = {}
+		self._seed_tables = {}
+		self._seed_auth = {}
 		self.db = FakeDB(self)
 
+	def meta_for(self, doctype) -> dict:
+		meta = self.metadata.get(doctype)
+		if meta is None:
+			raise DoesNotExistError(f"unknown DocType {doctype}")
+		return meta
+
 	# -- fixtures ------------------------------------------------------------
+	def _etablissement_row(
+		self, name, company, active, siret, nom="FICTIF", prenom="Jean"
+	) -> dict:
+		"""One seeded establishment. Each carries its own SIRET: it is unique."""
+
+		return {
+			"doctype": ETABLISSEMENT_DOCTYPE,
+			"name": name,
+			"company": company,
+			"nom": nom,
+			"prenom": prenom,
+			"service": "25",
+			"active": active,
+			"motdepasse": MASKED_PASSWORD,
+			**{**ETABLISSEMENT_DATA, "siret": siret},
+		}
+
 	def seed(self):
 		self.tables["Employee"] = {
 			EMPLOYEE: {
@@ -284,6 +397,7 @@ class Store:
 				"employee_name": EMPLOYEE_NAME,
 				"company": COMPANY,
 				"start_date": START_DATE,
+				"status": "Draft",
 				"docstatus": 1,
 			},
 			OTHER_TIMESHEET: {
@@ -293,6 +407,7 @@ class Store:
 				"employee_name": "Marie Fictive",
 				"company": COMPANY,
 				"start_date": START_DATE,
+				"status": "Draft",
 				"docstatus": 1,
 			},
 		}
@@ -324,7 +439,42 @@ class Store:
 			SALES_ORDER: {"doctype": "Sales Order", "name": SALES_ORDER},
 			OTHER_SALES_ORDER: {"doctype": "Sales Order", "name": OTHER_SALES_ORDER},
 		}
+		#: One active establishment per company, plus an inactive one: exactly one
+		#: active establishment matches ``COMPANY``, the case a DPAE prefills.
+		self.tables[ETABLISSEMENT_DOCTYPE] = {
+			ETABLISSEMENT: self._etablissement_row(
+				ETABLISSEMENT, COMPANY, 1, ETABLISSEMENT_DATA["siret"]
+			),
+			OTHER_COMPANY_ETABLISSEMENT: self._etablissement_row(
+				OTHER_COMPANY_ETABLISSEMENT, OTHER_COMPANY, 1, "55566677788899"
+			),
+			INACTIVE_ETABLISSEMENT: self._etablissement_row(
+				INACTIVE_ETABLISSEMENT, COMPANY, 0, "11122233344455", nom="FICTIF-INACTIF"
+			),
+		}
+		self.auth = {
+			(ETABLISSEMENT_DOCTYPE, ETABLISSEMENT, "motdepasse"): FICTIVE_PASSWORD,
+			(ETABLISSEMENT_DOCTYPE, OTHER_COMPANY_ETABLISSEMENT, "motdepasse"): FICTIVE_PASSWORD,
+			(ETABLISSEMENT_DOCTYPE, INACTIVE_ETABLISSEMENT, "motdepasse"): FICTIVE_PASSWORD,
+		}
 		self.tables[DPAE_DOCTYPE] = {}
+		self._seed_tables = {
+			doctype: {name: dict(row) for name, row in rows.items()}
+			for doctype, rows in self.tables.items()
+			if doctype != DPAE_DOCTYPE
+		}
+		self._seed_auth = dict(self.auth)
+
+	def restore(self):
+		"""Reset the tables to the seeded fixtures, dropping what a test added."""
+
+		for doctype, rows in self._seed_tables.items():
+			self.tables[doctype] = {name: dict(row) for name, row in rows.items()}
+		self.tables[DPAE_DOCTYPE] = {}
+		self.auth = dict(self._seed_auth)
+		self.log_lines.clear()
+		self.session_roles = {"HR Manager"}
+		self._series = {}
 
 	# -- frappe entry points -------------------------------------------------
 	def throw(self, message, exc=None, title=None, **kwargs):
@@ -361,7 +511,7 @@ class Store:
 		if controller is None:
 			raise DoesNotExistError(f"unknown DocType {doctype}")
 		doc = controller()
-		for field in self.meta["fields"]:
+		for field in self.meta_for(doctype)["fields"]:
 			setattr(doc, field["fieldname"], None)
 		doc.doctype = doctype
 		doc.name = None
@@ -387,14 +537,33 @@ class Store:
 			return _nowdate()
 		return value
 
-	def _autoname(self) -> str:
+	def _autoname(self, doctype) -> str:
+		"""The two series the double seeds: ``DPAE-<year>-`` and ``ETB-``."""
+
 		year = datetime.date.today().year
-		key = f"DPAE-{year}"
-		self._series[key] = self._series.get(key, 0) + 1
-		return f"{key}-{self._series[key]:05d}"
+		prefix = {DPAE_DOCTYPE: f"DPAE-{year}", ETABLISSEMENT_DOCTYPE: "ETB"}.get(doctype, doctype)
+		self._series[prefix] = self._series.get(prefix, 0) + 1
+		return f"{prefix}-{self._series[prefix]:05d}"
+
+	def _save_passwords(self, doc, meta) -> None:
+		"""Move every ``Password`` value to the ``__Auth`` table and mask the row."""
+
+		doctype = getattr(doc, "doctype", DPAE_DOCTYPE)
+		for field in meta["fields"]:
+			if field.get("fieldtype") != "Password":
+				continue
+			fieldname = field["fieldname"]
+			value = getattr(doc, fieldname, None)
+			if not value or _is_masked(value):
+				continue
+			self.auth[(doctype, doc.name, fieldname)] = value
+			setattr(doc, fieldname, MASKED_PASSWORD)
 
 	def insert(self, doc):
-		for field in self.meta["fields"]:
+		doctype = getattr(doc, "doctype", None) or DPAE_DOCTYPE
+		meta = self.meta_for(doctype)
+
+		for field in meta["fields"]:
 			name = field["fieldname"]
 			if getattr(doc, name, None) in (None, "") and field.get("default"):
 				setattr(doc, name, self._default(field["default"]))
@@ -404,26 +573,28 @@ class Store:
 
 		missing = [
 			field["fieldname"]
-			for field in self.meta["fields"]
+			for field in meta["fields"]
 			if field.get("reqd") and getattr(doc, field["fieldname"], None) in (None, "", [])
 		]
 		if missing:
 			raise MandatoryError(f"mandatory fields missing: {', '.join(missing)}")
 
 		if not doc.name:
-			doc.name = self._autoname()
+			doc.name = self._autoname(doctype)
+
+		self._save_passwords(doc, meta)
 
 		row = {key: value for key, value in doc.__dict__.items() if not key.startswith("_")}
-		row.update({"doctype": DPAE_DOCTYPE, "docstatus": 0, "creation": f"{_nowdate()} 00:00:00"})
-		self.tables[DPAE_DOCTYPE][doc.name] = row
+		row.update({"doctype": doctype, "docstatus": 0, "creation": f"{_nowdate()} 00:00:00"})
+		self.tables.setdefault(doctype, {})[doc.name] = row
 		return doc
 
 
 _ACTIVE_STORE = None
 
 
-def load_metadata() -> dict:
-	with open(METADATA_PATH, encoding="utf-8") as handle:
+def load_metadata(doctype: str = DPAE_DOCTYPE) -> dict:
+	with open(METADATA_PATHS[doctype], encoding="utf-8") as handle:
 		return json.load(handle)
 
 
@@ -441,11 +612,21 @@ def load_socle():
 	return importlib.import_module("hrms.hr.dpae")
 
 
+def _load_controller(doctype: str):
+	"""Load one controller by file path, under the double's ``frappe`` module."""
+
+	spec = importlib.util.spec_from_file_location(CONTROLLER_MODULES[doctype], CONTROLLER_PATHS[doctype])
+	module = importlib.util.module_from_spec(spec)
+	sys.modules[CONTROLLER_MODULES[doctype]] = module
+	spec.loader.exec_module(module)
+	return module
+
+
 def install():
-	"""Install the Frappe double, load the controller and return the store.
+	"""Install the Frappe double, load the controllers and return the store.
 
 	Idempotent: several test modules share one process, and a second installation
-	would bind the controller of one store to the ``frappe`` module of another.
+	would bind the controllers of one store to the ``frappe`` module of another.
 	"""
 
 	global _ACTIVE_STORE
@@ -453,7 +634,7 @@ def install():
 	if _ACTIVE_STORE is not None:
 		return _ACTIVE_STORE
 
-	metadata = load_metadata()
+	metadata = {doctype: load_metadata(doctype) for doctype in METADATA_PATHS}
 	store = Store(metadata)
 	store.seed()
 	_ACTIVE_STORE = store
@@ -500,25 +681,22 @@ def install():
 
 	load_socle()
 
-	spec = importlib.util.spec_from_file_location(CONTROLLER_MODULE, CONTROLLER_PATH)
-	module = importlib.util.module_from_spec(spec)
-	sys.modules[CONTROLLER_MODULE] = module
-	spec.loader.exec_module(module)
+	store.controllers = {}
+	for doctype in CONTROLLER_PATHS:
+		module = _load_controller(doctype)
+		store.doctype_classes[doctype] = getattr(module, doctype)
+		store.controllers[doctype] = module
+	#: The ``DPAE`` controller module, kept under its historical name.
+	store.controller = store.controllers[DPAE_DOCTYPE]
 
-	store.doctype_classes[DPAE_DOCTYPE] = module.DPAE
-	store.controller = module
-
-	reset()
+	store.restore()
 	return store
 
 
 def reset():
-	"""Drop the declarations between tests, keeping the fixtures."""
+	"""Drop what the tests added, keeping the fixtures."""
 
-	_ACTIVE_STORE.tables[DPAE_DOCTYPE] = {}
-	_ACTIVE_STORE.log_lines.clear()
-	_ACTIVE_STORE.session_roles = {"HR Manager"}
-	_ACTIVE_STORE._series = {}
+	_ACTIVE_STORE.restore()
 
 
 def complete_declaration(store, **overrides):
@@ -532,6 +710,7 @@ def complete_declaration(store, **overrides):
 		employee_name=EMPLOYEE_NAME,
 		company=COMPANY,
 		sales_order=SALES_ORDER,
+		etablissement=ETABLISSEMENT,
 		status="Brouillon",
 		declared_on=DECLARED_ON,
 		**COMPLETE_DECLARATION,
@@ -539,4 +718,22 @@ def complete_declaration(store, **overrides):
 	doc.insert()
 	for key, value in overrides.items():
 		setattr(doc, key, value)
+	return doc
+
+
+def insert_etablissement(store, **values):
+	"""Insert an establishment with the fictive employer data, minus the overrides."""
+
+	payload = {
+		"company": COMPANY,
+		"nom": "FICTIF",
+		"prenom": "Jean",
+		"service": "25",
+		"active": 1,
+		"motdepasse": FICTIVE_PASSWORD,
+		**ETABLISSEMENT_DATA,
+	}
+	payload.update(values)
+	doc = store.new_doc(ETABLISSEMENT_DOCTYPE, **payload)
+	doc.insert()
 	return doc

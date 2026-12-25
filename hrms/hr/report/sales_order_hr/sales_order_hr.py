@@ -8,7 +8,7 @@ Chaque ``Timesheet Detail`` rattachee a la commande apparait avec sa propre
 ligne, qui porte son ``timesheet_detail``, sa ``sales_order``, son ``employee``,
 son ``activity_type`` et ses bornes ``from_time``/``to_time``. La ligne affiche
 aussi la declaration DPAE qui la couvre, reduite a son nom et a son statut
-(``Brouillon``, ``Validé``, ``Test``) : le NIR, le mot de passe et le jeton du
+(``Brouillon``, ``Validé``, ``Test``, ``Déclaré``) : le NIR, le mot de passe et le jeton du
 brouillon ne quittent jamais le document, et une ligne sans ``Timesheet Detail``
 ne porte aucune action DPAE.
 """

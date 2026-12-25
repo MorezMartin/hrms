@@ -85,9 +85,11 @@ class DpaeMetadataTest(DpaeTestCase):
 				self.assertEqual(field["options"], options)
 		self.assertEqual(self.fields["timesheet_detail"].get("unique"), 1)
 
-	def test_status_stops_at_draft_validation_and_test(self):
+	def test_status_vocabulary_stops_before_any_deposit(self):
+		# ``Déclaré`` belongs to the vocabulary but is reserved for the deposit
+		# confirmation workflow: no draft, validation or test flow produces it.
 		options = self.fields["status"]["options"].split("\n")
-		self.assertEqual(options, ["Brouillon", "Validé", "Test"])
+		self.assertEqual(options, ["Brouillon", "Validé", "Test", "Déclaré"])
 		self.assertEqual(self.fields["status"]["default"], "Brouillon")
 		for forbidden_status in ("Déposé", "Réel", "Real", "Deposited"):
 			self.assertNotIn(forbidden_status, options)
@@ -167,23 +169,13 @@ class DpaeDraftCreationTest(DpaeTestCase):
 		self.assertEqual(doc.start_time, "09:00")
 
 	def test_hr_only_fields_stay_empty(self):
+		# The employer block is prefilled from the single active establishment of
+		# the company; everything only HR can attest stays empty.
 		doc = self.create()
 		for fieldname in ("nir", "nir_key", "birth_town", "birth_department_code"):
 			with self.subTest(field=fieldname):
 				self.assertIn(getattr(doc, fieldname), (None, ""))
-		for fieldname in (
-			"siret",
-			"ape_code",
-			"urssaf_code",
-			"employer_street_designation",
-			"employer_postal_code",
-			"employer_town",
-			"employer_phone_number",
-			"contract_type",
-			"nature_code",
-			"health_service_code",
-			"end_date",
-		):
+		for fieldname in ("contract_type", "nature_code", "health_service_code", "end_date"):
 			with self.subTest(field=fieldname):
 				self.assertIn(getattr(doc, fieldname), (None, ""))
 
@@ -341,15 +333,10 @@ class DpaeValidationTest(DpaeTestCase):
 		with self.assertRaises(harness.ValidationError) as raised:
 			draft.validate()
 		message = str(raised.exception)
-		# The identity and the dates were read from the records; what HR has not
-		# entered yet is named field by field.
+		# The identity and the dates were read from the records, the employer block
+		# came from the single active establishment; what HR has not entered yet is
+		# named field by field.
 		for fieldname in (
-			"siret",
-			"ape_code",
-			"urssaf_code",
-			"employer_street_designation",
-			"employer_postal_code",
-			"employer_town",
 			"nir",
 			"birth_town",
 			"birth_department_code",
@@ -461,7 +448,7 @@ class DpaeTestFlowTest(DpaeTestCase):
 		with self.assertRaises(harness.ValidationError) as raised:
 			self.controller.generate_test_xml(doc.name)
 		message = str(raised.exception)
-		for fieldname in ("siret", "nir", "health_service_code"):
+		for fieldname in ("nir", "health_service_code", "contract_type"):
 			with self.subTest(field=fieldname):
 				self.assertIn(fieldname, message)
 

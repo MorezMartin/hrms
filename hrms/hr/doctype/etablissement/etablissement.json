@@ -1,0 +1,187 @@
+{
+ "actions": [],
+ "autoname": "ETB-.#####",
+ "creation": "2026-12-25 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "identite_section",
+  "company",
+  "siret",
+  "nom",
+  "prenom",
+  "service",
+  "active",
+  "column_break_identite",
+  "motdepasse",
+  "employeur_section",
+  "ape_code",
+  "urssaf_code",
+  "column_break_employeur",
+  "employer_street_designation",
+  "employer_postal_code",
+  "employer_town",
+  "employer_phone_number"
+ ],
+ "fields": [
+  {
+   "description": "Un \u00e9tablissement d\u00e9crit un compte abonn\u00e9 URSSAF : un SIRET, une identit\u00e9 d'abonn\u00e9 et les donn\u00e9es employeur d\u00e9clar\u00e9es avec lui.",
+   "fieldname": "identite_section",
+   "fieldtype": "Section Break",
+   "label": "Identit\u00e9 de l'abonn\u00e9"
+  },
+  {
+   "description": "Soci\u00e9t\u00e9 \u00e0 laquelle l'\u00e9tablissement appartient. Une DPAE ne peut \u00eatre d\u00e9clar\u00e9e que sur un \u00e9tablissement de sa soci\u00e9t\u00e9.",
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Soci\u00e9t\u00e9",
+   "options": "Company",
+   "reqd": 1
+  },
+  {
+   "description": "14 chiffres, unique : deux \u00e9tablissements ne peuvent pas porter le m\u00eame SIRET.",
+   "fieldname": "siret",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "SIRET",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "nom",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Nom de l'abonn\u00e9",
+   "reqd": 1
+  },
+  {
+   "fieldname": "prenom",
+   "fieldtype": "Data",
+   "label": "Pr\u00e9nom de l'abonn\u00e9",
+   "reqd": 1
+  },
+  {
+   "default": "25",
+   "description": "25 = d\u00e9clarant direct ou tiers d\u00e9clarant, 98 = concentrateur (NAT/5493).",
+   "fieldname": "service",
+   "fieldtype": "Select",
+   "in_standard_filter": 1,
+   "label": "Service",
+   "options": "25\n98",
+   "reqd": 1
+  },
+  {
+   "default": "1",
+   "description": "Un \u00e9tablissement inactif n'est jamais propos\u00e9 au choix ni accept\u00e9 par une DPAE.",
+   "fieldname": "active",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Actif"
+  },
+  {
+   "fieldname": "column_break_identite",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Mot de passe du compte abonn\u00e9 (8 \u00e0 30 caract\u00e8res, bornes Swagger). Champ Password en permlevel 1 : System Manager seul peut l'\u00e9crire ou le lire, il n'est jamais copi\u00e9, list\u00e9, export\u00e9, rapport\u00e9 ni renvoy\u00e9 \u00e0 un appelant.",
+   "fieldname": "motdepasse",
+   "fieldtype": "Password",
+   "label": "Mot de passe du compte abonn\u00e9",
+   "no_copy": 1,
+   "permlevel": 1
+  },
+  {
+   "description": "Donn\u00e9es employeur recopi\u00e9es dans une DPAE cr\u00e9\u00e9e depuis une ligne de feuille de temps quand un seul \u00e9tablissement actif correspond \u00e0 la soci\u00e9t\u00e9.",
+   "fieldname": "employeur_section",
+   "fieldtype": "Section Break",
+   "label": "Employeur"
+  },
+  {
+   "fieldname": "ape_code",
+   "fieldtype": "Data",
+   "label": "Code NAF/APE"
+  },
+  {
+   "fieldname": "urssaf_code",
+   "fieldtype": "Data",
+   "label": "Code URSSAF"
+  },
+  {
+   "fieldname": "column_break_employeur",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "employer_street_designation",
+   "fieldtype": "Data",
+   "label": "Adresse de l'employeur (voie)"
+  },
+  {
+   "fieldname": "employer_postal_code",
+   "fieldtype": "Data",
+   "label": "Code postal"
+  },
+  {
+   "fieldname": "employer_town",
+   "fieldtype": "Data",
+   "label": "Commune de l'employeur"
+  },
+  {
+   "fieldname": "employer_phone_number",
+   "fieldtype": "Data",
+   "label": "T\u00e9l\u00e9phone de l'employeur"
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "is_submittable": 0,
+ "links": [],
+ "modified": "2026-12-25 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "HR",
+ "name": "Etablissement",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "HR Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "read": 1,
+   "role": "HR User"
+  }
+ ],
+ "row_format": "Dynamic",
+ "search_fields": "company,siret,nom",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "siret",
+ "track_changes": 1
+}

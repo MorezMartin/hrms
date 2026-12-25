@@ -240,6 +240,21 @@ Les trois ressources de retours sont paramétrées par chemin : elles ne doivent
 commencer sans `/` ni finir par `/` (un paramètre est ajouté ensuite), et cette
 contrainte est vérifiée à la construction.
 
+## Établissement — chemin de production
+
+Le compte abonné n'est pas lu dans l'environnement en production : il est porté
+par le DocType `Etablissement`, un SIRET par établissement (14 chiffres, unique),
+avec `nom`, `prenom`, `service` (`25` ou `98`) et le mot de passe dans un champ
+`Password` en `permlevel: 1`. Frappe le chiffre dans `__Auth`, le remplace par un
+placeholder dans la ligne et ne l'affiche ni en liste, ni en filtre, ni à
+l'export ; seul System Manager peut l'écrire ou le lire.
+
+Côté serveur, `hrms.hr.doctype.dpae.dpae.load_config_from_etablissement(name)` —
+HR Manager ou System Manager, **non whitelistée** — construit le `DpaeConfig` avec
+`doc.get_password("motdepasse")` et ne renvoie jamais le secret : il reste dans
+l'objet, dont `repr()` l'exclut. `load_config_from_environment()` reste le chemin
+des tests hors ligne et n'est pas le chemin de production.
+
 ## Validation locale
 
 `validate_dues(dues, *, declared_on=None, enforce_hire_window=True,

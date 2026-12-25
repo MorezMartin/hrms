@@ -11,6 +11,7 @@ const DPAE_STATUS_COLORS = {
 	Brouillon: "orange",
 	Validé: "green",
 	Test: "blue",
+	"Déclaré": "purple",
 };
 
 function has_dpae_role() {

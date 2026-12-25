@@ -14,6 +14,7 @@
   "column_break_liens",
   "sales_order",
   "company",
+  "etablissement",
   "status",
   "declared_on",
   "employeur_section",
@@ -107,14 +108,22 @@
    "reqd": 1
   },
   {
+   "description": "\u00c9tablissement (SIRET) sous lequel la d\u00e9claration est d\u00e9pos\u00e9e. Pr\u00e9rempli quand un seul \u00e9tablissement actif correspond \u00e0 la soci\u00e9t\u00e9 ; laiss\u00e9 vide, et donc \u00e0 choisir par les RH, quand il n'y en a aucun ou plusieurs.",
+   "fieldname": "etablissement",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "\u00c9tablissement",
+   "options": "Etablissement"
+  },
+  {
    "default": "Brouillon",
-   "description": "Aucun statut de d\u00e9p\u00f4t r\u00e9el : le parcours s'arr\u00eate \u00e0 la validation locale et au XML de test.",
+   "description": "D\u00e9clar\u00e9 n'est produit que par le workflow de confirmation de d\u00e9p\u00f4t : ni un brouillon, ni la validation RH, ni un XML de test ne le posent.",
    "fieldname": "status",
    "fieldtype": "Select",
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Statut",
-   "options": "Brouillon\nValid\u00e9\nTest",
+   "options": "Brouillon\nValid\u00e9\nTest\nD\u00e9clar\u00e9",
    "reqd": 1
   },
   {

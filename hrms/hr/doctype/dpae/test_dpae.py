@@ -3,9 +3,10 @@
 """Bench suite of the ``DPAE`` DocType.
 
 Same parcours as ``tests/test_dpae_doctype.py``, played against a real site:
-an employee, a submitted timesheet with one line, the draft created from that
-line, the local validation, the duplicate refusal, the permission refusal and the
-test flow.
+an active establishment of the test company, an employee, a submitted timesheet
+with one line, the draft created from that line (employer block prefilled from the
+establishment), the local validation, the duplicate refusal, the permission
+refusal and the test flow.
 
     bench --site <site> run-tests --doctype DPAE
 
@@ -37,6 +38,7 @@ FICTIVE_NIR_KEY = "40"
 class TestDPAE(HRMSTestSuite):
 	def setUp(self):
 		super().setUp()
+		self.etablissement = self.make_etablissement()
 		self.employee = make_employee("dpae_test@example.com", company="_Test Company")
 		self.timesheet = make_timesheet(self.employee, company="_Test Company")
 		self.timesheet_detail = self.timesheet.time_logs[0].name
@@ -44,6 +46,30 @@ class TestDPAE(HRMSTestSuite):
 	def tearDown(self):
 		frappe.set_user("Administrator")
 		frappe.db.rollback()
+
+	def make_etablissement(self, **values):
+		"""The single active establishment of the test company, SIRET included."""
+
+		payload = {
+			"doctype": "Etablissement",
+			"company": "_Test Company",
+			"siret": "12345678901234",
+			"nom": "FICTIF",
+			"prenom": "Jean",
+			"service": "25",
+			"active": 1,
+			"motdepasse": "motdepasse-fictif",
+			"ape_code": "6201Z",
+			"urssaf_code": "751",
+			"employer_street_designation": "1 RUE FICTIVE",
+			"employer_postal_code": "75001",
+			"employer_town": "PARIS",
+			"employer_phone_number": "0102030405",
+			**values,
+		}
+		doc = frappe.get_doc(payload)
+		doc.insert(ignore_permissions=True)
+		return doc
 
 	def make_declaration(self, **values):
 		doc = create_from_timesheet_detail(self.timesheet_detail)
@@ -106,10 +132,16 @@ class TestDPAE(HRMSTestSuite):
 			"nir_key",
 			"birth_town",
 			"birth_department_code",
-			"siret",
 			"health_service_code",
+			"contract_type",
+			"nature_code",
 		):
 			self.assertFalse(doc.get(fieldname), f"{fieldname} must be entered by HR")
+
+		# The employer block is the one of the single active establishment.
+		self.assertEqual(doc.etablissement, self.etablissement.name)
+		self.assertEqual(doc.siret, "12345678901234")
+		self.assertEqual(doc.employer_town, "PARIS")
 
 	def test_a_line_is_declared_once(self):
 		create_from_timesheet_detail(self.timesheet_detail)
@@ -129,8 +161,8 @@ class TestDPAE(HRMSTestSuite):
 		with self.assertRaises(frappe.ValidationError) as raised:
 			doc.save()
 		message = str(raised.exception)
-		self.assertIn("siret", message)
 		self.assertIn("nir", message)
+		self.assertIn("health_service_code", message)
 
 	def test_incoherent_links_are_refused(self):
 		doc = self.make_declaration()
