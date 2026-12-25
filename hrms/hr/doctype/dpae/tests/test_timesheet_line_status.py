@@ -117,6 +117,9 @@ PRE_SAVEPOINT_COMMIT = "425bd483634b81cb0ff85bc2248a015aac2d9f5b"
 #: The commit of this package before the ``Sent`` cycle: no memorised status, no
 #: line-change invalidation and no refusal of a declared line edit.
 PRE_SENT_COMMIT = "dd535dbed70437129fcc03d05d194cdb99f04123"
+#: The commit of this package before the direct hook was fixed: it refused an
+#: unchanged re-save of a declared line and rewrote the parent from ``validate``.
+PRE_DIRECT_FIX_COMMIT = "7d1539f43a953d6ef393f1fe8c8360b7f77dbc0f"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -2509,12 +2512,19 @@ class DeclaredLineEditRefusedTest(SentCycleTestCase):
 
 
 class DirectDetailHookTest(SentCycleTestCase):
-	"""A row saved on its own obeys the same rules, through the doc_events."""
+	"""A row saved on its own obeys the same rules, through the doc_events.
+
+	``validate`` compares the row with the stored one: an unchanged re-save and a
+	technical-column rewrite are accepted and write nothing, a real business
+	change of a row a ``Déclaré`` declaration covers is refused, and nothing on
+	the sheet is written in either case — the parent waits for the row to be
+	stored.
+	"""
 
 	def test_the_hooks_are_registered_on_the_detail_doctype(self):
 		source = source_of(HOOKS_PATH)
 		block = source.split('"Timesheet Detail": {', 1)[1].split("},", 1)[0]
-		for event in ("validate", "after_insert", "on_trash"):
+		for event in ("validate", "after_insert", "after_delete", "on_trash"):
 			with self.subTest(event=event):
 				self.assertIn(event, block)
 		self.assertIn("line_status.settle_direct_detail_change", block)
@@ -2527,82 +2537,301 @@ class DirectDetailHookTest(SentCycleTestCase):
 			timesheet_block.index("reconcile_timesheet_detail_statuses"),
 		)
 
-	def test_a_declared_line_cannot_be_saved_directly(self):
+	def declared_line(self, status="Declared"):
+		"""One line a ``Déclaré`` declaration covers, on a sheet claiming ``status``."""
+
+		self.declare()
+		self.sheet()["status"] = status
+		self.sheet()["pre_declared_status"] = "Sent"
+		return status
+
+	def test_an_unchanged_resave_of_a_declared_line_is_accepted(self):
+		"""The architect probe: an untouched re-save must not be refused."""
+
+		self.declared_line()
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+		before_declarations = {
+			name: dict(row) for name, row in self.store.tables[harness.DPAE_DOCTYPE].items()
+		}
+
+		self.line_status.settle_direct_detail_change(self.row(harness.DETAIL), "validate")
+
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line(), before_line)
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], before_declarations)
+
+	def test_a_technical_change_alone_is_accepted_without_writing(self):
+		self.declared_line()
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+		row = self.row(
+			harness.DETAIL,
+			modified="2026-12-25 22:30:00",
+			modified_by="desk@example.com",
+			idx=4,
+			docstatus=1,
+			status="Declared",
+		)
+
+		self.line_status.settle_direct_detail_change(row, "validate")
+
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line(), before_line)
+
+	def test_a_business_change_of_a_declared_line_is_refused(self):
+		self.declared_line()
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.line_status.settle_direct_detail_change(
+				self.row(harness.DETAIL, hours=9.5), "validate"
+			)
+
+		self.assertIn(harness.DETAIL, str(raised.exception))
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line(), before_line)
+
+	def test_the_declaration_status_is_not_changed_by_the_refusal(self):
+		self.declared_line()
+		with self.assertRaises(harness.ValidationError):
+			self.line_status.settle_direct_detail_change(
+				self.row(harness.DETAIL, hours=9.5), "validate"
+			)
+		self.assertEqual(
+			[row.get("status") for row in self.store.tables[harness.DPAE_DOCTYPE].values()],
+			["Déclaré"],
+		)
+
+	def test_a_refused_change_quotes_the_line_but_no_value(self):
+		self.declared_line()
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.line_status.settle_direct_detail_change(
+				self.row(harness.DETAIL, hours=9876.5), "validate"
+			)
+		self.assertNotIn("9876.5", str(raised.exception))
+
+	def test_a_business_change_writes_no_sheet_during_validate(self):
+		"""The second architect probe: ``validate`` must not rewrite the parent."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.line_status.settle_direct_detail_change(
+			self.row(harness.DETAIL, hours=9.5), "validate"
+		)
+
+		self.assertEqual(self.sheet()["status"], "Sent")
+		self.assertEqual(self.sheet()["pre_declared_status"], "Sent")
+
+	def test_the_refusal_answers_the_change_state(self):
+		"""The answer is the comparison's, so a caller does not compare twice."""
+
+		self.assertEqual(
+			self.line_status.refuse_declared_detail_edit(self.row(harness.DETAIL)),
+			"unchanged",
+		)
+		self.assertEqual(
+			self.line_status.refuse_declared_detail_edit(
+				self.row(harness.DETAIL, hours=9.5)
+			),
+			"changed",
+		)
+
+		self.declared_line()
+		with self.assertRaises(harness.ValidationError):
+			self.line_status.refuse_declared_detail_edit(
+				self.row(harness.DETAIL, hours=7.5)
+			)
+
+	def test_a_fresh_row_is_a_change(self):
+		fresh = harness._dict(parent=harness.TIMESHEET, hours=3.0)
+		self.assertEqual(self.line_status.detail_change_state(fresh), "added")
+
+	def test_a_row_without_parent_settles_nothing(self):
+		self.assertIsNone(self.line_status.settle_stored_detail(harness._dict(name="x")))
+
+
+class DirectDetailSettlementTest(SentCycleTestCase):
+	"""The parent is invalidated after the row moved, never before, and atomically."""
+
+	def test_a_business_change_downgrades_the_sheet_after_the_write(self):
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
+
+		self.assertEqual(self.line()["hours"], 9.5)
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_the_parent_is_untouched_until_the_row_is_stored(self):
+		"""Read on its own, ``validate`` writes the sheet nowhere."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		before_sheet = dict(self.sheet())
+
+		self.line_status.settle_direct_detail_change(
+			self.row(harness.DETAIL, hours=9.5), "validate"
+		)
+
+		self.assertEqual(self.sheet(), before_sheet)
+
+	def test_an_unchanged_resave_settles_nothing_after_persistence(self):
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		before_sheet = dict(self.sheet())
+
+		harness.save_direct_detail(self.store, harness.DETAIL)
+
+		self.assertEqual(self.sheet(), before_sheet)
+
+	def test_a_declared_sheet_is_downgraded_by_a_row_it_does_not_freeze(self):
+		self.add_line()
+		self.declare(harness.DETAIL)
+		self.sheet()["status"] = "Declared"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		harness.save_direct_detail(self.store, SECOND_DETAIL, hours=7.0)
+
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_a_refused_parent_write_leaves_no_trace(self):
+		"""Atomicity: the settlement is rolled back and the row with it."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
+
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line(), before_line)
+
+	def test_the_settlement_releases_its_savepoint_on_success(self):
+		self.sheet()["status"] = "Sent"
+
+		harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
+
+		self.assertIn(
+			self.line_status.DIRECT_DETAIL_SAVEPOINT, self.store.released_savepoints
+		)
+		self.assertEqual(self.store.savepoints, {})
+
+	def test_the_settlement_rolls_its_savepoint_back_on_failure(self):
+		self.sheet()["status"] = "Sent"
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
+
+		self.assertIn(self.line_status.DIRECT_DETAIL_SAVEPOINT, self.store.rollbacks)
+		self.assertNotIn(
+			self.line_status.DIRECT_DETAIL_SAVEPOINT, self.store.released_savepoints
+		)
+
+	def test_a_half_written_settlement_is_rolled_back(self):
+		"""Sensitivity: the savepoint restores a parent written before the failure.
+
+		The settlement is one write of two columns; a failure between them would
+		leave a sheet claiming ``Draft`` with its memo still set. The savepoint is
+		what makes that impossible, and this probe writes the status first, then
+		raises, outside any outer transaction.
+		"""
+
+		frappe_db = sys.modules["frappe"].db
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		before_sheet = dict(self.sheet())
+		original = self.line_status.downgrade_timesheet_status
+
+		def exploding(timesheet):
+			frappe_db.set_value(
+				"Timesheet",
+				timesheet,
+				{"status": "Draft", "pre_declared_status": None},
+			)
+			raise harness.PermissionError("no write permission on Timesheet")
+
+		self.line_status.downgrade_timesheet_status = exploding
+		self.addCleanup(
+			setattr, self.line_status, "downgrade_timesheet_status", original
+		)
+
+		with self.assertRaises(harness.PermissionError):
+			self.line_status.settle_stored_detail(self.row(harness.DETAIL))
+
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.store.savepoints, {})
+
+	def test_an_undeclared_row_deletion_downgrades_the_sheet(self):
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		harness.delete_direct_detail(self.store, harness.DETAIL)
+
+		self.assertNotIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_the_parent_is_untouched_while_the_row_is_still_there(self):
+		self.sheet()["status"] = "Sent"
+		before_sheet = dict(self.sheet())
+
+		self.line_status.settle_direct_detail_change(self.row(harness.DETAIL), "on_trash")
+
+		self.assertEqual(self.sheet(), before_sheet)
+
+	def test_a_declared_row_cannot_be_deleted(self):
 		self.declare()
 		self.sheet()["status"] = "Declared"
 		before_sheet = dict(self.sheet())
 		before_line = dict(self.line())
 
 		with self.assertRaises(harness.ValidationError):
-			self.line_status.settle_direct_detail_change(
-				self.row(harness.DETAIL, hours=9.5)
-			)
+			harness.delete_direct_detail(self.store, harness.DETAIL)
 
-		self.assertEqual(self.sheet(), before_sheet)
+		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
 		self.assertEqual(self.line(), before_line)
+		self.assertEqual(self.sheet(), before_sheet)
 
-	def test_an_undeclared_line_on_a_sent_sheet_downgrades_it(self):
-		self.sheet()["status"] = "Sent"
-		self.sheet()["pre_declared_status"] = "Sent"
-
-		self.line_status.settle_direct_detail_change(
-			harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
-		)
-
-		self.assertEqual(self.sheet()["status"], "Draft")
-		self.assertIsNone(self.sheet()["pre_declared_status"])
-
-	def test_a_declared_sheet_is_downgraded_by_an_undeclared_row(self):
-		self.add_line()
-		self.declare(harness.DETAIL)
+	def test_a_failed_deletion_settlement_restores_the_row(self):
 		self.sheet()["status"] = "Declared"
 		self.sheet()["pre_declared_status"] = "Sent"
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+		self.refuse_timesheet_write()
 
-		self.line_status.settle_direct_detail_change(
-			harness._dict(name=SECOND_DETAIL, parent=harness.TIMESHEET)
-		)
+		with self.assertRaises(harness.PermissionError):
+			harness.delete_direct_detail(self.store, harness.DETAIL)
 
-		self.assertEqual(self.sheet()["status"], "Draft")
-		self.assertIsNone(self.sheet()["pre_declared_status"])
+		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
+		self.assertEqual(self.line(), before_line)
+		self.assertEqual(self.sheet(), before_sheet)
 
-	def test_a_fresh_row_downgrades_its_sheet(self):
-		self.sheet()["status"] = "Sent"
-		self.line_status.settle_direct_detail_change(harness._dict(parent=harness.TIMESHEET))
-		self.assertEqual(self.sheet()["status"], "Draft")
-
-	def test_the_parent_write_needs_the_aggregate_roles(self):
+	def test_the_settlement_needs_the_aggregate_roles(self):
 		self.sheet()["status"] = "Sent"
 		before_sheet = dict(self.sheet())
 		self.store.session_roles = {"Sales User"}
 
 		with self.assertRaises(harness.PermissionError):
-			self.line_status.settle_direct_detail_change(
-				harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
-			)
+			harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
 
 		self.assertEqual(self.sheet(), before_sheet)
-
-	def test_the_parent_write_needs_the_timesheet_permission(self):
-		self.sheet()["status"] = "Sent"
-		before_sheet = dict(self.sheet())
-		self.store.session_roles = {"HR User"}
-		self.refuse_timesheet_write()
-
-		with self.assertRaises(harness.PermissionError):
-			self.line_status.settle_direct_detail_change(
-				harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
-			)
-
-		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line()["hours"], 2.0)
 
 	def test_a_structurally_cancelled_sheet_is_left_alone(self):
 		self.sheet()["status"] = "Declared"
 		self.sheet()["docstatus"] = 2
 		self.sheet()["pre_declared_status"] = "Sent"
 
-		self.line_status.settle_direct_detail_change(
-			harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
-		)
+		harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
 
 		self.assertEqual(self.sheet()["status"], "Declared")
 		self.assertEqual(self.sheet()["pre_declared_status"], "Sent")
@@ -2611,6 +2840,77 @@ class DirectDetailHookTest(SentCycleTestCase):
 	def test_a_row_without_parent_writes_nothing(self):
 		self.assertIsNone(self.line_status.downgrade_timesheet_status(None))
 		self.assertIsNone(self.line_status.downgrade_timesheet_status(""))
+
+
+class DirectHookRedControlTest(SentCycleTestCase):
+	"""The fixed direct hook is new: at ``7d1539f`` both probes failed.
+
+	The ``line_status`` module of that commit is executed here, from the commit
+	itself and under the same double, so this is the behaviour the architect
+	probes found and not a re-reading of its sources: an unchanged re-save of a
+	line a ``Déclaré`` declaration covers was refused, and a business change
+	rewrote the parent from ``validate`` while the row was not stored yet.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.base_line_status = load_source_module(
+			"line_status_pre_direct_fix_under_test",
+			source_at_commit(PRE_DIRECT_FIX_COMMIT, "hrms/hr/doctype/dpae/line_status.py"),
+			LINE_STATUS_PATH,
+		)
+
+	def declared_line(self):
+		self.declare()
+		self.sheet()["status"] = "Declared"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+	def test_the_base_refused_an_unchanged_resave_of_a_declared_line(self):
+		self.declared_line()
+
+		with self.assertRaises(harness.ValidationError):
+			self.base_line_status.settle_direct_detail_change(
+				self.row(harness.DETAIL), "validate"
+			)
+
+		self.line_status.settle_direct_detail_change(self.row(harness.DETAIL), "validate")
+		self.assertEqual(self.line()["status"], "Declared")
+
+	def test_the_base_wrote_the_parent_from_validate(self):
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.base_line_status.settle_direct_detail_change(
+			self.row(harness.DETAIL, hours=9.5), "validate"
+		)
+
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.line()["hours"], 2.0)
+
+	def test_the_corrected_hook_keeps_the_parent_until_the_write(self):
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.line_status.settle_direct_detail_change(
+			self.row(harness.DETAIL, hours=9.5), "validate"
+		)
+
+		self.assertEqual(self.sheet()["status"], "Sent")
+		harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_base_deferred_nothing_on_deletion(self):
+		"""Its ``on_trash`` already wrote the parent before the row left."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.base_line_status.settle_direct_detail_change(
+			self.row(harness.DETAIL), "on_trash"
+		)
+
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
 
 
 class SentCycleRedControlTest(SentCycleTestCase):

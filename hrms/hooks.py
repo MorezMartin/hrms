@@ -197,6 +197,7 @@ doc_events = {
 	"Timesheet Detail": {
 		"validate": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
 		"after_insert": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
+		"after_delete": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
 		"on_trash": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
 	},
 	"Payment Entry": {

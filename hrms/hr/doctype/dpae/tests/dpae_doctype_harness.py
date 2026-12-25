@@ -891,6 +891,78 @@ def complete_declaration(store, detail=DETAIL, **overrides):
 	return doc
 
 
+#: The savepoints these helpers take around a direct row write, one per path.
+DIRECT_SAVE_SAVEPOINT = "test_direct_detail_save"
+DIRECT_DELETE_SAVEPOINT = "test_direct_detail_delete"
+
+
+def _direct_detail_doc(store, name, changes=None, row=None):
+	"""The document Frappe hands to the ``Timesheet Detail`` hooks.
+
+	A child row is saved as a document carrying every column of the stored row
+	plus the edit, so the hook can compare the two states. ``row`` seeds a fresh
+	row, which has no stored counterpart yet. ``flags`` is the in-memory mapping
+	``validate`` leaves its answer in, exactly as Frappe's ``Document.flags``.
+	"""
+
+	values = dict(store.tables["Timesheet Detail"].get(name) or row or {})
+	values.update({"doctype": "Timesheet Detail", "name": name})
+	values.update(changes or {})
+	doc = _dict(values)
+	doc.flags = _dict()
+	return doc
+
+
+def save_direct_detail(store, name=DETAIL, event="after_insert", **changes):
+	"""Play a direct ``Timesheet Detail`` save the way Frappe orders it.
+
+	One savepoint opens the transaction, ``validate`` runs, the row is written,
+	then ``after_insert`` runs — and any exception rolls the whole thing back and
+	propagates, exactly as a refused save does on a site. That is what makes the
+	atomicity of the deferred invalidation provable offline: a parent write the
+	hook refuses restores the row it was settling.
+	"""
+
+	line_status = store.line_status
+	doc = _direct_detail_doc(store, name, changes)
+	store.db.savepoint(DIRECT_SAVE_SAVEPOINT)
+	try:
+		line_status.settle_direct_detail_change(doc, "validate")
+		store.tables["Timesheet Detail"][name] = {
+			key: value for key, value in doc.items() if key != "flags"
+		}
+		line_status.settle_direct_detail_change(doc, event)
+	except Exception:
+		store.db.rollback(save_point=DIRECT_SAVE_SAVEPOINT)
+		raise
+	else:
+		store.db.release_savepoint(DIRECT_SAVE_SAVEPOINT)
+	return doc
+
+
+def delete_direct_detail(store, name=DETAIL):
+	"""Play a direct ``Timesheet Detail`` deletion the way Frappe orders it.
+
+	``on_trash`` runs while the row still exists, the row is removed, then
+	``after_delete`` runs; an exception rolls the deletion back, so a sheet the
+	hooks refuse to settle keeps the row that was about to leave.
+	"""
+
+	line_status = store.line_status
+	doc = _direct_detail_doc(store, name)
+	store.db.savepoint(DIRECT_DELETE_SAVEPOINT)
+	try:
+		line_status.settle_direct_detail_change(doc, "on_trash")
+		store.tables["Timesheet Detail"].pop(name, None)
+		line_status.settle_direct_detail_change(doc, "after_delete")
+	except Exception:
+		store.db.rollback(save_point=DIRECT_DELETE_SAVEPOINT)
+		raise
+	else:
+		store.db.release_savepoint(DIRECT_DELETE_SAVEPOINT)
+	return doc
+
+
 def insert_etablissement(store, **values):
 	"""Insert an establishment with the fictive employer data, minus the overrides."""
 

@@ -55,6 +55,15 @@ a line covered by a ``Déclaré`` declaration is refused outright, on the sheet
 (:func:`settle_direct_detail_change`): no write on the sheet, the line or the
 declaration, and no automatic declaration-status change.
 
+A row saved on its own follows the same division of labour the declaration
+already obeys: the *refusal* happens in ``validate``, where nothing is stored
+yet, and the *invalidation* of the parent waits for ``after_insert`` or
+``after_delete``, inside a savepoint. A refused save therefore never announces a
+change it did not make, and a refused parent write never leaves a half-rewritten
+aggregate behind. Only a real change settles anything: the hook compares the row
+with the one the database holds (:func:`detail_change_state`), so an unchanged
+re-save or a technical-column rewrite is accepted and writes nothing.
+
 The field itself is installed by the ordinary HRMS path — it is returned by
 :func:`hrms.setup.get_custom_fields` and the ``v16_0`` patches of the same names
 create it on existing sites — without touching ERPNext and without a network
@@ -135,6 +144,26 @@ TECHNICAL_DETAIL_FIELDS = frozenset(
 		PRE_DECLARED_STATUS_FIELD,
 	}
 )
+
+#: The savepoint a row saved on its own takes around the parent invalidation it
+#: triggers. The invalidation runs after the row is stored, so a refused write —
+#: roles or ``write`` permission — rolls the settlement back instead of leaving
+#: the sheet half-rewritten; the exception then takes the row with it.
+DIRECT_DETAIL_SAVEPOINT = "dpae_direct_detail_settlement"
+
+#: The three answers :func:`detail_change_state` gives about a row saved on its
+#: own: a fresh row, a real business change, or a save that moved nothing the
+#: work is made of.
+DETAIL_ADDED = "added"
+DETAIL_CHANGED = "changed"
+DETAIL_UNCHANGED = "unchanged"
+
+#: Where ``validate`` leaves the answer it computed, for the ``after_insert``
+#: hook that runs once the row is stored. ``flags`` is an in-memory attribute no
+#: column stores, so the memo cannot be persisted, sent by a client or read as a
+#: business value; the post-write hook compares nothing again — it could not, the
+#: row already carries the change — it reads this.
+DETAIL_CHANGE_FLAG = "dpae_detail_change_state"
 
 
 def timesheet_detail_field() -> dict:
@@ -491,6 +520,53 @@ def changed_details(previous_rows, current_rows) -> list:
 	return changed
 
 
+def stored_detail_row(name) -> dict | None:
+	"""The row ``name`` the database holds, or ``None`` when there is none.
+
+	Read before the save writes it — ``validate`` runs first — so this is the
+	state a client was sent. Every column is read: the comparison needs the
+	business ones, and their list is the row's, not a constant that could drift
+	from the meta. One row, one query, no secret.
+	"""
+
+	if not name or not frappe.db.exists(TIMESHEET_DETAIL_DOCTYPE, name):
+		return None
+	rows = (
+		frappe.db.get_all(
+			TIMESHEET_DETAIL_DOCTYPE, filters={"name": name}, fields=["*"]
+		)
+		or []
+	)
+	return dict(rows[0]) if rows else None
+
+
+def detail_change_state(doc) -> str:
+	"""How a row saved on its own differs from the row the database holds.
+
+	``added`` when there is no stored counterpart — an insert has not written
+	anything yet — ``changed`` when a business column differs, and ``unchanged``
+	when only technical columns or the derived ``status`` moved
+	(:data:`TECHNICAL_DETAIL_FIELDS`): a re-save of a loaded row, or the
+	projection rewriting the line, changes nothing.
+
+	The doc is the one Frappe hands to the hook, so it carries every column of
+	the row; the comparison walks the union of both sides so a column only one
+	of them has counts as a change instead of vanishing from the answer.
+	"""
+
+	name = doc.get("name") if hasattr(doc, "get") else None
+	stored = stored_detail_row(name)
+	if stored is None:
+		return DETAIL_ADDED
+
+	before = _business_state(stored)
+	after = _business_state(doc)
+	for key in set(before) | set(after):
+		if before.get(key) != after.get(key):
+			return DETAIL_CHANGED
+	return DETAIL_UNCHANGED
+
+
 def previous_detail_rows(doc) -> list:
 	"""The lines the database holds for ``doc``, before this save writes them.
 
@@ -574,35 +650,153 @@ def settle_timesheet_lines(doc, method=None) -> None:
 	setattr(doc, PRE_DECLARED_STATUS_FIELD, None)
 
 
-def settle_direct_detail_change(doc, method=None) -> None:
-	"""Settle a ``Timesheet Detail`` row saved on its own.
+def _detail_flags(doc):
+	"""The in-memory ``flags`` of ``doc``, ``None`` when it has none.
+
+	``flags`` is not a column: Frappe keeps it for the duration of one save, and
+	the offline double strips it from the row. A plain mapping handed to a hook
+	directly has none, which is why every reader tolerates ``None``.
+	"""
+
+	flags = getattr(doc, "flags", None)
+	return flags if isinstance(flags, dict) else None
+
+
+def _remember_change_state(doc, state) -> None:
+	"""Leave ``state`` for the post-write hook, in memory only."""
+
+	flags = _detail_flags(doc)
+	if flags is not None:
+		flags[DETAIL_CHANGE_FLAG] = state
+
+
+def _remembered_change_state(doc) -> str | None:
+	"""The answer ``validate`` computed, or ``None`` when it left none."""
+
+	flags = _detail_flags(doc)
+	if flags is None:
+		return None
+	return flags.get(DETAIL_CHANGE_FLAG)
+
+
+def settle_direct_detail_change(doc, method=None) -> str | None:
+	"""Settle a ``Timesheet Detail`` row saved on its own, event by event.
 
 	Frappe saves a child row through its parent, where this hook never runs and
 	:func:`settle_timesheet_lines` covers the save. A row saved directly — the
-	desk, a script, an API — still obeys the same rules, hence the ``Timesheet
-	Detail`` doc_events: a row covered by a ``Déclaré`` declaration is refused
-	before it is written, and any other change clears a ``Sent`` or ``Declared``
-	claim on the parent, because the information it carries is no longer the one
-	that was sent.
+	desk, a script, an API — still obeys the same rules, hence the
+	``Timesheet Detail`` doc_events, and the events do not do the same thing:
+
+	* ``validate`` compares the row with the one the database holds
+	  (:func:`detail_change_state`) and refuses a real business change of a row a
+	  ``Déclaré`` declaration covers. An unchanged re-save, and a save that only
+	  moves technical columns or the derived ``status``, are accepted and write
+	  nothing. ``validate`` never writes the parent: the row is not stored yet,
+	  so a write there would announce a change that a refused save never made.
+	* ``after_insert`` and ``after_delete`` run once the row is stored or gone.
+	  The parent is invalidated there, inside :data:`DIRECT_DETAIL_SAVEPOINT`, so
+	  a refused write leaves the sheet exactly as it was and the exception takes
+	  the row back with it.
+	* ``on_trash`` refuses the deletion of a row a ``Déclaré`` declaration covers,
+	  while the row still exists to be read, and writes nothing.
+
+	An event this hook does not know settles nothing.
 	"""
 
-	name = doc.get("name") if hasattr(doc, "get") else None
-	if not name:
-		# A fresh row: no declaration can cover it yet, but the sheet it joins
-		# may already claim a status its lines no longer describe.
-		downgrade_timesheet_status(doc.get("parent") if hasattr(doc, "get") else None)
-		return
+	if method == "on_trash":
+		refuse_declared_detail_delete(doc)
+		return None
+	if method in ("after_insert", "after_delete"):
+		return settle_stored_detail(doc)
+	if method in (None, "validate"):
+		refuse_declared_detail_edit(doc)
+		return None
+	return None
 
-	if declaration_statuses([name]).get(name) == DECLARATION_DECLARED:
+
+def refuse_declared_detail_edit(doc) -> str:
+	"""Refuse a real business change of a row a ``Déclaré`` declaration covers.
+
+	``validate`` only, and only after the comparison: an unchanged re-save, or a
+	save that only rewrites technical columns, is accepted and writes nothing —
+	which is what the desk does when it saves a loaded row without touching it.
+
+	The refusal happens before the row is stored, so nothing is written on the
+	sheet, the row or the declaration, and the ``DPAE`` keeps the status it has:
+	withdrawing a declared line stays an explicit server act, never a side
+	effect of an edit. Returns the comparison's answer, so a caller may tell a
+	change from a re-save without comparing twice.
+	"""
+
+	state = detail_change_state(doc)
+	_remember_change_state(doc, state)
+	if state == DETAIL_UNCHANGED:
+		return state
+
+	name = doc.get("name") if hasattr(doc, "get") else None
+	if name and declaration_statuses([name]).get(name) == DECLARATION_DECLARED:
 		frappe.throw(
 			_(
 				"la ligne {0} est couverte par une DPAE Déclaré : elle ne peut plus "
-				"être modifiée ni supprimée avant un retrait serveur explicite"
+				"être modifiée, supprimée ni déplacée avant un retrait serveur explicite"
 			).format(name),
 			frappe.ValidationError,
 		)
+	return state
 
-	downgrade_timesheet_status(doc.get("parent") if hasattr(doc, "get") else None)
+
+def refuse_declared_detail_delete(doc) -> str | None:
+	"""Refuse deleting a row a ``Déclaré`` declaration covers.
+
+	``on_trash`` only: the row still exists while the hook runs, so the
+	declaration that covers it can be read. Nothing is written — the deletion is
+	simply refused, and the statement stays what the service received. Returns
+	the name of the row the hook was given, removed or not.
+	"""
+
+	name = doc.get("name") if hasattr(doc, "get") else None
+	if name and declaration_statuses([name]).get(name) == DECLARATION_DECLARED:
+		frappe.throw(
+			_(
+				"la ligne {0} est couverte par une DPAE Déclaré : elle ne peut plus "
+				"être supprimée avant un retrait serveur explicite"
+			).format(name),
+			frappe.ValidationError,
+		)
+	return name
+
+
+def settle_stored_detail(doc) -> str | None:
+	"""Invalidate the parent of a row that is now stored, or now gone.
+
+	``after_insert`` and ``after_delete`` only: the parent is rewritten once the
+	row really moved, never ahead of the write it describes. A save
+	``validate`` already answered ``unchanged`` settles nothing — the row carries
+	the same work it did, so no claim of the sheet became false — and neither does
+	a row that names no sheet. The transition is an aggregate write, so it is
+	gated like the others (:func:`downgrade_timesheet_status`) and taken inside
+	:data:`DIRECT_DETAIL_SAVEPOINT`: a refused write rolls the settlement back
+	and raises, so the sheet keeps the status it had and no half-rewritten
+	aggregate survives the failure. Returns the resulting parent status,
+	``None`` when there was nothing to settle.
+	"""
+
+	if _remembered_change_state(doc) == DETAIL_UNCHANGED:
+		return None
+
+	parent = doc.get("parent") if hasattr(doc, "get") else None
+	if not parent:
+		return None
+
+	frappe.db.savepoint(DIRECT_DETAIL_SAVEPOINT)
+	try:
+		status = downgrade_timesheet_status(parent)
+	except Exception:
+		frappe.db.rollback(save_point=DIRECT_DETAIL_SAVEPOINT)
+		raise
+	else:
+		frappe.db.release_savepoint(DIRECT_DETAIL_SAVEPOINT)
+		return status
 
 
 def downgrade_timesheet_status(timesheet) -> str | None:
@@ -614,8 +808,12 @@ def downgrade_timesheet_status(timesheet) -> str | None:
 	stays ``Draft``. Writing the parent is an aggregate transition, so it is
 	gated like the promotion and the withdrawal: the caller must hold one of
 	:data:`AGGREGATE_ROLES` and the ``write`` permission on this very sheet, and
-	both are checked before anything is written. Returns the resulting status,
-	``None`` when there is no sheet.
+	both are checked before anything is written.
+
+	The caller is always a hook that runs *after* the write it settles —
+	:func:`settle_stored_detail` for a row saved on its own, never ``validate`` —
+	so this function never announces a change that was not stored. Returns the
+	resulting status, ``None`` when there is no sheet.
 	"""
 
 	if not timesheet:
