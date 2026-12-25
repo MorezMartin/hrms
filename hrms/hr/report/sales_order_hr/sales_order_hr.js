@@ -3,6 +3,57 @@
 /* eslint-disable */
 
 let n = [];
+
+//: DPAE actions and DPAE status are HR only: the report is also open to sales
+//: and accounts roles, which see the line and never the declaration.
+const DPAE_ROLES = ["HR User", "HR Manager"];
+const DPAE_STATUS_COLORS = {
+	Brouillon: "orange",
+	Validé: "green",
+	Test: "blue",
+};
+
+function has_dpae_role() {
+	// ``frappe.user.has_role`` accepts a list and answers for any of them.
+	return !!frappe.user.has_role(DPAE_ROLES);
+}
+
+function dpae_text(value) {
+	return frappe.utils.escape_html(value == null ? "" : String(value));
+}
+
+function dpae_name(value) {
+	return String(value == null ? "" : value).replace(/[^\w./-]/g, "");
+}
+
+window.hrms = window.hrms || {};
+
+window.hrms.open_dpae = function (name) {
+	if (name) {
+		frappe.set_route("Form", "DPAE", name);
+	}
+};
+
+window.hrms.create_dpae_from_line = function (timesheet_detail) {
+	if (!timesheet_detail) {
+		return;
+	}
+	frappe.call({
+		method: "hrms.hr.doctype.dpae.dpae.create_from_timesheet_detail",
+		args: { timesheet_detail: timesheet_detail },
+		freeze: true,
+		callback: (r) => {
+			if (r.exc || !r.message || !r.message.name) {
+				frappe.msgprint(
+					__("Le brouillon DPAE n'a pas pu être créé : vérifiez les champs du brouillon.")
+				);
+				return;
+			}
+			window.hrms.open_dpae(r.message.name);
+		},
+	});
+};
+
 frappe.query_reports["Sales Order HR"] = {
 	"filters": [
 		{
@@ -145,6 +196,24 @@ frappe.query_reports["Sales Order HR"] = {
 				value = v.outerHTML;
 			};
 		};
-	return value;
+			// data is the whole report row; row is its index in the data table.
+		if (column.id == 'dpae_status') {
+			const status = data && data.dpae_status;
+			if (!status || !has_dpae_role()) {
+				return "";
+			}
+			return `<span class="indicator-pill ${DPAE_STATUS_COLORS[status] || "gray"}">${dpae_text(status)}</span>`;
+		};
+		if (column.id == 'dpae') {
+			const timesheet_detail = data && data.timesheet_detail;
+			if (!timesheet_detail || !has_dpae_role()) {
+				return "";
+			}
+			if (data.dpae) {
+				return `<button class="btn btn-xs btn-default" onclick="window.hrms.open_dpae('${dpae_name(data.dpae)}')">${dpae_text(data.dpae)}</button>`;
+			}
+			return `<button class="btn btn-xs btn-default" onclick="window.hrms.create_dpae_from_line('${dpae_name(timesheet_detail)}')">${dpae_text(__("Créer"))}</button>`;
+		};
+return value;
 	}
 };

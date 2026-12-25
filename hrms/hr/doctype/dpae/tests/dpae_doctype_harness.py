@@ -153,11 +153,15 @@ class FakeDB:
 	def _matches(self, row, filters) -> bool:
 		for field, expected in (filters or {}).items():
 			actual = row.get(field)
-			if isinstance(expected, tuple):
+			if isinstance(expected, (tuple, list)):
 				operator, wanted = expected
 				if operator == "!=" and actual == wanted:
 					return False
 				if operator == "=" and actual != wanted:
+					return False
+				if operator == "in" and actual not in wanted:
+					return False
+				if operator == "not in" and actual in wanted:
 					return False
 			elif actual != expected:
 				return False
@@ -438,9 +442,16 @@ def load_socle():
 
 
 def install():
-	"""Install the Frappe double, load the controller and return the store."""
+	"""Install the Frappe double, load the controller and return the store.
+
+	Idempotent: several test modules share one process, and a second installation
+	would bind the controller of one store to the ``frappe`` module of another.
+	"""
 
 	global _ACTIVE_STORE
+
+	if _ACTIVE_STORE is not None:
+		return _ACTIVE_STORE
 
 	metadata = load_metadata()
 	store = Store(metadata)

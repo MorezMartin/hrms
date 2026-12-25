@@ -2,11 +2,26 @@
 # Copyright (c) 2023, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+"""Rapport ``Sales Order HR`` : besoins humains d'une commande et lignes rattachees.
+
+Chaque ``Timesheet Detail`` rattachee a la commande apparait avec sa propre
+ligne, qui porte son ``timesheet_detail``, sa ``sales_order``, son ``employee``,
+son ``activity_type`` et ses bornes ``from_time``/``to_time``. La ligne affiche
+aussi la declaration DPAE qui la couvre, reduite a son nom et a son statut
+(``Brouillon``, ``Validé``, ``Test``) : le NIR, le mot de passe et le jeton du
+brouillon ne quittent jamais le document, et une ligne sans ``Timesheet Detail``
+ne porte aucune action DPAE.
+"""
+
+import itertools
+
 import frappe
 from frappe import _
-from frappe.utils import get_datetime, datetime
-import itertools
+from frappe.utils import datetime, get_datetime
+
 from erpnext.setup.doctype.item_group import item_group
+
+from hrms.hr.doctype.dpae.declarations import declarations_for, is_hr_user
 
 
 def _sort_key(value):
@@ -20,6 +35,28 @@ def _sort_key(value):
 	if value is None:
 		return (1, "")
 	return (0, str(value))
+
+
+def with_dpae_state(lines):
+	"""Attach the declaration covering each ``Timesheet Detail`` line.
+
+	A line without a ``Timesheet Detail`` gets no DPAE key at all, so the report
+	cannot offer an action on it. Only an HR session receives the name and the
+	status of a draft: the report is also open to sales and accounts roles, which
+	must not learn that a payroll declaration exists. The NIR, the password and
+	the token are never read here.
+	"""
+	if not is_hr_user():
+		return lines
+
+	states = declarations_for([line.get('timesheet_detail') for line in lines])
+	for line in lines:
+		state = states.get(line.get('timesheet_detail'))
+		if not state:
+			continue
+		line['dpae'] = state['dpae']
+		line['dpae_status'] = state['status']
+	return lines
 
 
 def execute(filters=None):
@@ -51,6 +88,9 @@ def get_columns():
 		{'fieldname' : 'shift_type', 'label': _('Shift Type'), 'fieldtype': 'Data', 'width': 80},
 		{'fieldname' : 'activity_type', 'label': _('Activity Type'), 'fieldtype': 'Data', 'width': 120},
 		{'fieldname' : 'timesheets', 'label': _('Timesheets'), 'fieldtype': 'Link', 'options': 'Timesheet', 'width': 80},
+		{'fieldname' : 'timesheet_detail', 'label': _('Timesheet Detail'), 'fieldtype': 'Link', 'options': 'Timesheet Detail', 'width': 160},
+		{'fieldname' : 'dpae', 'label': _('DPAE'), 'fieldtype': 'Link', 'options': 'DPAE', 'width': 160},
+		{'fieldname' : 'dpae_status', 'label': _('DPAE Status'), 'fieldtype': 'Data', 'width': 100},
 		{'fieldname' : 'from_time', 'label': _('From Time'), 'fieldtype': 'Datetime', 'width': 200},
 		{'fieldname' : 'to_time', 'label': _('To Time'), 'fieldtype': 'Datetime', 'width': 200},
 	]
@@ -119,7 +159,7 @@ def get_avaibilities(filters=None):
 		savs, srqs, sas, ts_s = [], [], [], []
 		emp_name = frappe.db.get_value('Employee', emp, 'employee_name')
 		emp_list = [{'name': emp_name, 'employee': emp, 'employee_name': emp_name, 'indent': 1}]
-#		emps.append({'name': emp_name, 'employee': emp, 'employee_name': emp_name, 'indent': 1})		
+#		emps.append({'name': emp_name, 'employee': emp, 'employee_name': emp_name, 'indent': 1})
 		for shift_av in shift_avs:
 			if shift_av['employee'] == emp:
 				savs.append({
@@ -149,15 +189,15 @@ def get_avaibilities(filters=None):
 					'timesheets': ts['name']
 					})
 		for sav, srq, sa, ts, e in itertools.zip_longest(savs, srqs, sas, ts_s, emp_list):
-			if sav == None:
+			if sav is None:
 				sav = {}
-			if srq == None:
+			if srq is None:
 				srq = {}
-			if sa == None:
+			if sa is None:
 				sa = {}
-			if ts == None:
+			if ts is None:
 				ts = {}
-			if e != None:
+			if e is not None:
 				line = {**e, **sav, **srq, **sa, **ts}
 			else:
 				line = {**sav, **srq, **sa, **ts, 'indent': 2}
@@ -166,8 +206,6 @@ def get_avaibilities(filters=None):
 
 def get_sales_orders(filters=None):
 	res = [{'name': _('Sales Order'), 'indent': 0}]
-	wigp = frappe.db.get_single_value('Selling Settings', 'workforce_item_group')
-	wigs = item_group.get_child_item_groups(wigp)
 	sos = frappe.db.get_all(
 			'Sales Order',
 			{
@@ -181,11 +219,11 @@ def get_sales_orders(filters=None):
 	sols_qties_list = []
 	for so in sos:
 		if filters.get('items'):
-			items = frappe.db.get_all('Sales Order Item', 
+			items = frappe.db.get_all('Sales Order Item',
 							 {
-								 'parent': so['name'], 
+								 'parent': so['name'],
 								 'item_code': ['in', filters.get('items')]
-								 }, 
+								 },
 							 ['item_code', 'qty', 'uom', 'description'],
 							 order_by='idx asc'
 							 )
@@ -194,7 +232,7 @@ def get_sales_orders(filters=None):
 							 {
 								 'parent': so['name'],
 								 'item_code': ['in', get_working_items()]
-								 }, 
+								 },
 							 ['item_code', 'qty', 'uom', 'description'],
 							 order_by='idx asc'
 							 )
@@ -266,7 +304,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 		tls = frappe.db.get_all(
 				'Timesheet Detail',
 				{'sales_order': sales_order, 'docstatus': ['<', '2'], 'activity_type': ['in', filters.get('activity_type')]},
-				['parent', 'activity_type', 'from_time', 'to_time'],
+				['name', 'parent', 'sales_order', 'activity_type', 'from_time', 'to_time'],
 				order_by='from_time asc'
 				)
 		n_tls = frappe.db.count(
@@ -299,7 +337,7 @@ def get_sales_order_links(sales_order=None, filters=None):
 		tls = frappe.db.get_all(
 				'Timesheet Detail',
 				{'sales_order': sales_order, 'docstatus': ['<', '2']},
-				['parent', 'activity_type', 'from_time', 'to_time'],
+				['name', 'parent', 'sales_order', 'activity_type', 'from_time', 'to_time'],
 				order_by='from_time asc'
 				)
 		n_tls = frappe.db.count(
@@ -307,17 +345,37 @@ def get_sales_order_links(sales_order=None, filters=None):
 				{'sales_order': sales_order, 'docstatus': ['<', '2']}
 				)
 	qties = {'shift_requests': n_srqs, 'shift_assignments': n_sass, 'timesheets': n_tls}
+	orphans = []
 	for tl in tls:
 		# Le parent peut avoir ete supprime : get_all(...)[0] leverait IndexError.
+		# La ligne reste alors visible, portee par sa Timesheet Detail et sa
+		# commande, sans salarie connu : elle n'est ni perdue ni inventee.
+		if not tl.get('name'):
+			continue
 		parent_ts = frappe.get_all(
 			'Timesheet',
 			{'name': tl['parent'], 'docstatus': ['<', '2']},
 			['name', 'employee'],
 		)
 		if not parent_ts:
+			orphans.append({
+				'name': tl['name'],
+				'timesheet_detail': tl['name'],
+				'sales_order': tl.get('sales_order') or sales_order,
+				'activity_type': tl.get('activity_type'),
+				'from_time': tl.get('from_time'),
+				'to_time': tl.get('to_time'),
+				'indent': 2,
+			})
 			continue
 		ts = parent_ts[0]
-		ts.update({'from_time': tl['from_time'], 'to_time': tl['to_time'], 'activity_type': tl['activity_type']})
+		ts.update({
+			'timesheet_detail': tl['name'],
+			'sales_order': tl.get('sales_order') or sales_order,
+			'from_time': tl.get('from_time'),
+			'to_time': tl.get('to_time'),
+			'activity_type': tl.get('activity_type'),
+		})
 		tss.append(ts)
 	employees = [rq['employee'] for rq in srqs]
 	employees += [aas['employee'] for aas in sass]
@@ -374,21 +432,24 @@ def get_sales_order_links(sales_order=None, filters=None):
 					'employee': emp,
 					'employee_name': frappe.db.get_value('Employee', ts['employee'], 'employee_name'),
 					'timesheets': ts['name'],
+					'timesheet_detail': ts['timesheet_detail'],
+					'sales_order': ts['sales_order'],
 					'activity_type': ts['activity_type'],
 					'from_time': ts['from_time'],
 					'to_time': ts['to_time'],
 					})
 		for srq, sa, ts in itertools.zip_longest(srq_s, sa_s, ts_s):
-			if srq == None:
+			if srq is None:
 				srq = {}
-			if sa == None:
+			if sa is None:
 				sa = {}
-			if ts == None:
+			if ts is None:
 				ts = {}
 			line = {**srq, **sa, **ts, 'indent': 2}
 			sols.append(line)
-		sols = sorted(sols, key=lambda d: _sort_key(d.get("from_time")))
-	return { 'sols': sols, 'qties': qties }
+	sols.extend(orphans)
+	sols = sorted(sols, key=lambda d: _sort_key(d.get("from_time")))
+	return { 'sols': with_dpae_state(sols), 'qties': qties }
 
 def get_summary(filters=None):
 	sos = frappe.db.get_all(

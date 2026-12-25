@@ -39,6 +39,7 @@ statement.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 
@@ -47,16 +48,13 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import get_datetime, getdate, nowdate
 
+from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
 from hrms.hr.dpae.config import DpaeConfig
 from hrms.hr.dpae.constants import MODE_TEST, SERVICE_DIRECT, XML_ENCODING
 from hrms.hr.dpae.errors import DpaeConfigError, DpaeValidationError
 from hrms.hr.dpae.models import Contract, DpaeDues, Employee, EmployeeGroup, Employer
 from hrms.hr.dpae.validation import validate_dues
 from hrms.hr.dpae.xml_builder import build_dpae_xml
-
-#: Roles allowed to declare and to render a test flow. HR only: a timesheet user
-#: sees the line, not the payroll identifiers it becomes.
-HR_ROLES = ("HR User", "HR Manager")
 
 STATUS_DRAFT = "Brouillon"
 STATUS_VALIDATED = "Validé"
@@ -412,6 +410,36 @@ def create_from_timesheet_detail(timesheet_detail: str, timesheet: str | None = 
 
 	doc.insert()
 	return doc
+
+
+@frappe.whitelist()
+def get_declarations(timesheet_details) -> dict:
+	"""Return the declarations of these lines to an authorised HR caller.
+
+	The Timesheet form asks for the state of the lines it displays, so it can
+	offer the creation only on a line that has none and open the existing draft
+	otherwise. The answer carries a name and a status per line and nothing else:
+	the NIR, the password and the token of a draft never leave it.
+
+	HR only, checked here and not only in the form: the name and the status of a
+	payroll declaration are HR data, and this endpoint must not become a way
+	around the permissions of the DocType.
+	"""
+
+	frappe.only_for(HR_ROLES)
+
+	if timesheet_details in (None, ""):
+		# Nothing displayed, nothing to declare: the form asks with its own lines.
+		return {}
+	if isinstance(timesheet_details, str):
+		try:
+			timesheet_details = json.loads(timesheet_details or "[]")
+		except ValueError:
+			_throw("timesheet_detail", _("la liste des lignes de feuille de temps est illisible"))
+	if not isinstance(timesheet_details, (list, tuple)):
+		_throw("timesheet_detail", _("une liste de lignes de feuille de temps est requise"))
+
+	return declarations_for(timesheet_details)
 
 
 @frappe.whitelist()
