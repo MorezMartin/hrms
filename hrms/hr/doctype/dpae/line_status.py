@@ -36,9 +36,28 @@ prove anything about it. ``Declared`` is therefore refused on it at validation
 while :func:`uncovered_lines` reports it as uncovered so a withdrawal pulls it
 back to ``Draft`` instead of leaving an aggregate nobody can open.
 
+The ``Sent`` cycle has rules of its own, carried by the same module. A
+promotion memorises the status the sheet carried in the technical
+``pre_declared_status`` field of ``Timesheet``
+(:func:`timesheet_pre_declared_field`), and a withdrawal restores it through
+:func:`restorable_status` when it is a valid ``Timesheet`` status the promotion
+could have memorised — ``Sent`` in particular — then clears the memorisation. A
+sheet whose lines
+changed since the promotion no longer says what a client was sent: the
+``Timesheet`` validate hook :func:`settle_timesheet_lines` compares the grid
+with the stored lines, returns the sheet to ``Draft`` and clears the memo, so a
+later withdrawal answers ``Draft``. The comparison ignores the technical columns
+and the derived ``status`` (:func:`changed_details`), which is what lets an
+unchanged re-save — and the projection itself — invalidate nothing. And because
+a declaration describes work the service already received, a save that touches
+a line covered by a ``Déclaré`` declaration is refused outright, on the sheet
+(:func:`settle_timesheet_lines`) as on a row saved on its own
+(:func:`settle_direct_detail_change`): no write on the sheet, the line or the
+declaration, and no automatic declaration-status change.
+
 The field itself is installed by the ordinary HRMS path — it is returned by
-:func:`hrms.setup.get_custom_fields` and the ``v16_0`` patch of the same name
-creates it on existing sites — without touching ERPNext and without a network
+:func:`hrms.setup.get_custom_fields` and the ``v16_0`` patches of the same names
+create it on existing sites — without touching ERPNext and without a network
 call. Both are idempotent: the definition is rebuilt identically on every call
 and the backfill only writes the rows whose value differs.
 """
@@ -70,12 +89,52 @@ TIMESHEET_STATUSES = (
 )
 
 LINE_STATUS_DRAFT = "Draft"
+LINE_STATUS_SENT = "Sent"
 LINE_STATUS_DECLARED = "Declared"
 
 #: The one declaration status that projects ``Declared`` on a line. The other
 #: values of ``DPAE.status`` stay in the declaration: a line never claims a
 #: draft, a validation or a test flow.
 DECLARATION_DECLARED = "Déclaré"
+
+#: The technical ``Timesheet`` field memorising the status a sheet carried
+#: before the aggregate promoted it to ``Declared``. Hidden, read-only and
+#: server-owned: the desk never reads it, :func:`restorable_status` is the only
+#: reader, and a withdrawal clears it once it has served.
+PRE_DECLARED_STATUS_FIELD = "pre_declared_status"
+
+#: Statuses a withdrawal never restores. ``Declared`` is the aggregate itself —
+#: putting it back would announce a coverage that just left — and the closed
+#: statuses are the ones the promotion refuses to overwrite, so a promotion can
+#: never have memorised one: restoring it would invent a state nobody produced.
+#: Every other option of ``Timesheet.status`` is valid: a sheet was a draft,
+#: already ``Sent``, ``Submitted`` or on a ``Payslip`` before it was declared.
+NON_RESTORABLE_STATUSES = (LINE_STATUS_DECLARED, "Billed", "Completed", "Cancelled")
+
+#: Columns that describe the row rather than the work: a save that only touches
+#: them, or the derived ``status``, has not changed what a client was sent. They
+#: are excluded from the comparison :func:`changed_details` makes, so an
+#: unchanged re-save — and the projection itself, which only writes ``status`` —
+#: invalidates nothing.
+TECHNICAL_DETAIL_FIELDS = frozenset(
+	{
+		"doctype",
+		"name",
+		"owner",
+		"creation",
+		"modified",
+		"modified_by",
+		"docstatus",
+		"idx",
+		"parent",
+		"parenttype",
+		"parentfield",
+		"amended_from",
+		"flags",
+		LINE_STATUS_FIELD,
+		PRE_DECLARED_STATUS_FIELD,
+	}
+)
 
 
 def timesheet_detail_field() -> dict:
@@ -98,6 +157,33 @@ def timesheet_detail_field() -> dict:
 		"description": _(
 			"Statut de la ligne, tenu par le serveur : celui de la feuille, ou "
 			"Declared quand une DPAE liée est déclarée."
+		),
+	}
+
+
+def timesheet_pre_declared_field() -> dict:
+	"""The technical ``pre_declared_status`` custom field of ``Timesheet``.
+
+	Same options as ``Timesheet.status`` so the value it memorises is one the
+	sheet can carry back, ``read_only`` and ``no_copy`` because only
+	:func:`~hrms.hr.doctype.dpae.dpae.sync_timesheet_declared_status` writes it,
+	and ``hidden`` so the desk never offers it. Returned as a fresh dict on every
+	call, like the line field: a caller may annotate its copy.
+	"""
+
+	return {
+		"fieldname": PRE_DECLARED_STATUS_FIELD,
+		"fieldtype": "Select",
+		"label": _("Statut avant déclaration"),
+		"options": "\n".join(TIMESHEET_STATUSES),
+		"read_only": 1,
+		"no_copy": 1,
+		"hidden": 1,
+		"print_hide": 1,
+		"insert_after": "status",
+		"description": _(
+			"Technique : statut de la feuille avant sa promotion en Declared, "
+			"restauré au retrait. Masqué, tenu par le serveur."
 		),
 	}
 
@@ -125,6 +211,24 @@ def expected_line_status(declaration_status, parent_status) -> str:
 		return LINE_STATUS_DECLARED
 	status = _parent_status(parent_status)
 	return LINE_STATUS_DRAFT if status == LINE_STATUS_DECLARED else status
+
+
+def restorable_status(prior) -> str:
+	"""The status a withdrawal restores from the memorised ``prior``.
+
+	A valid ``Timesheet.status`` is restored as it is — ``Draft``, ``Sent``,
+	``Submitted``, ``Payslip`` — because that is what the sheet carried before the
+	promotion, and the information did not change in between. ``Declared`` and the
+	closed statuses (:data:`NON_RESTORABLE_STATUSES`) are not: the first is the
+	aggregate being withdrawn, the others are states the promotion refuses to
+	overwrite, so a promotion cannot have memorised one. Anything else — a
+	missing value, a value the vocabulary does not know — falls back to
+	``Draft``, the safe answer.
+	"""
+
+	if prior in TIMESHEET_STATUSES and prior not in NON_RESTORABLE_STATUSES:
+		return prior
+	return LINE_STATUS_DRAFT
 
 
 def declaration_statuses(detail_names) -> dict:
@@ -311,6 +415,233 @@ def uncovered_lines(timesheet, undeclared_details=(), lines=None) -> list[str]:
 	]
 
 
+#: Roles allowed to move the parent aggregate — the promotion to ``Declared``,
+#: the withdrawal and the invalidation of a stale claim — on top of the ``write``
+#: permission of the very timesheet. A declaration is recorded by an ``HR User``
+#: but confirmed by an ``HR Manager`` or a ``System Manager``; moving the
+#: aggregate of a sheet they work on is the ``HR User``'s business, granting
+#: ``Déclaré`` is not. Defined here because the invalidation hook lives in this
+#: module and the aggregate transitions import it, so the list exists once.
+AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")
+
+
+def _row_dict(row) -> dict:
+	"""One ``Timesheet Detail`` row as a plain dict, whatever it is."""
+
+	if isinstance(row, dict):
+		return dict(row)
+	as_dict = getattr(row, "as_dict", None)
+	if callable(as_dict):
+		return dict(as_dict())
+	return {key: value for key, value in vars(row).items() if not key.startswith("_")}
+
+
+def _comparable(value):
+	"""One cell as a value two saves can be compared on."""
+
+	if value is None:
+		return None
+	if isinstance(value, str):
+		return value.strip() or None
+	return str(value)
+
+
+def _business_state(row) -> dict:
+	"""The columns of ``row`` that describe the work, not the row itself."""
+
+	return {
+		key: _comparable(value)
+		for key, value in _row_dict(row).items()
+		if key not in TECHNICAL_DETAIL_FIELDS and not key.startswith("_")
+	}
+
+
+def changed_details(previous_rows, current_rows) -> list:
+	"""Names of the lines a save changed, added or removed.
+
+	``previous_rows`` is what the database holds — the state a client was sent —
+	and ``current_rows`` the grid being saved. A row is *modified* when one of its
+	business columns differs, *removed* when it is absent from the grid, and
+	*added* when the grid carries a row without a name, since a fresh row has
+	none until the save autoname it. Technical columns and the derived ``status``
+	are ignored (:data:`TECHNICAL_DETAIL_FIELDS`), so an unchanged re-save — and
+	the projection itself, which only writes ``status`` — changes nothing. An
+	added row is reported as ``None``: it has no name to name.
+	"""
+
+	before = {}
+	for row in previous_rows or ():
+		name = _row_dict(row).get("name")
+		if name:
+			before[name] = _business_state(row)
+
+	after = {}
+	added = 0
+	for row in current_rows or ():
+		name = _row_dict(row).get("name")
+		if not name:
+			added += 1
+			continue
+		after[name] = _business_state(row)
+
+	changed = [name for name, state in after.items() if before.get(name) != state]
+	changed += [name for name in before if name not in after]
+	if added:
+		changed += [None] * added
+	return changed
+
+
+def previous_detail_rows(doc) -> list:
+	"""The lines the database holds for ``doc``, before this save writes them.
+
+	``get_doc_before_save()`` is Frappe's own previous document, so a loaded
+	sheet answers from memory. A document the grid built — and the offline
+	double, whose documents are plain mappings — falls back to the stored rows of
+	the same parent, which is the same state: ``validate`` runs before the write,
+	so the table still holds the previous lines.
+	"""
+
+	getter = getattr(doc, "get_doc_before_save", None)
+	if callable(getter):
+		before = getter()
+		rows = before.get("time_logs") if before is not None and hasattr(before, "get") else None
+		if rows is not None:
+			return list(rows)
+
+	name = doc.get("name") if hasattr(doc, "get") else None
+	if not name or not frappe.db.exists(TIMESHEET_DOCTYPE, name):
+		return []
+	return (
+		frappe.db.get_all(
+			TIMESHEET_DETAIL_DOCTYPE,
+			filters={"parent": name, "parenttype": "Timesheet"},
+			# Every column: the comparison needs the business ones, and their
+			# list is the row's, not a constant that could drift from the meta.
+			fields=["*"],
+		)
+		or []
+	)
+
+
+def settle_timesheet_lines(doc, method=None) -> None:
+	"""Settle a ``Timesheet`` save against the lines it already stored.
+
+	This is the first ``Timesheet`` validate hook, and it does the two things the
+	contract asks, in this order:
+
+	* **Refuse** a save that changes, removes or adds a line whose linked
+	  ``DPAE`` is ``Déclaré``. The declaration describes what the service
+	  received; editing the line under it would make the declaration describe
+	  work nobody declared. The refusal happens in ``validate``, before the row is
+	  stored, so nothing is written on the sheet, the line or the declaration —
+	  and the ``DPAE`` status is left as it is: withdrawing a declared line stays
+	  an explicit server act, never a side effect of a grid edit.
+	* **Invalidate** a ``Sent`` or ``Declared`` sheet the save really changed:
+	  the information a client received is gone, so the sheet falls back to
+	  ``Draft`` and its memorised status is cleared — which is what makes a later
+	  withdrawal answer ``Draft`` instead of restoring a ``Sent`` that no longer
+	  describes the lines.
+
+	A save that only touches technical columns, or re-saves the grid unchanged,
+	settles nothing: :func:`changed_details` ignores them. A sheet that is
+	neither ``Sent`` nor ``Declared`` keeps its status — there is nothing to
+	invalidate.
+	"""
+
+	changes = changed_details(
+		previous_detail_rows(doc),
+		doc.get("time_logs") if hasattr(doc, "get") else [],
+	)
+	if not changes:
+		return
+
+	names = [name for name in changes if name]
+	statuses = declaration_statuses(names) if names else {}
+	declared = [name for name in names if statuses.get(name) == DECLARATION_DECLARED]
+	if declared:
+		frappe.throw(
+			_(
+				"la ligne {0} est couverte par une DPAE Déclaré : elle ne peut plus "
+				"être modifiée, supprimée ni déplacée avant un retrait serveur explicite"
+			).format(", ".join(sorted(declared))),
+			frappe.ValidationError,
+		)
+
+	status = doc.get("status") if hasattr(doc, "get") else None
+	if status not in (LINE_STATUS_SENT, LINE_STATUS_DECLARED):
+		return
+	doc.status = LINE_STATUS_DRAFT
+	setattr(doc, PRE_DECLARED_STATUS_FIELD, None)
+
+
+def settle_direct_detail_change(doc, method=None) -> None:
+	"""Settle a ``Timesheet Detail`` row saved on its own.
+
+	Frappe saves a child row through its parent, where this hook never runs and
+	:func:`settle_timesheet_lines` covers the save. A row saved directly — the
+	desk, a script, an API — still obeys the same rules, hence the ``Timesheet
+	Detail`` doc_events: a row covered by a ``Déclaré`` declaration is refused
+	before it is written, and any other change clears a ``Sent`` or ``Declared``
+	claim on the parent, because the information it carries is no longer the one
+	that was sent.
+	"""
+
+	name = doc.get("name") if hasattr(doc, "get") else None
+	if not name:
+		# A fresh row: no declaration can cover it yet, but the sheet it joins
+		# may already claim a status its lines no longer describe.
+		downgrade_timesheet_status(doc.get("parent") if hasattr(doc, "get") else None)
+		return
+
+	if declaration_statuses([name]).get(name) == DECLARATION_DECLARED:
+		frappe.throw(
+			_(
+				"la ligne {0} est couverte par une DPAE Déclaré : elle ne peut plus "
+				"être modifiée ni supprimée avant un retrait serveur explicite"
+			).format(name),
+			frappe.ValidationError,
+		)
+
+	downgrade_timesheet_status(doc.get("parent") if hasattr(doc, "get") else None)
+
+
+def downgrade_timesheet_status(timesheet) -> str | None:
+	"""Put a ``Sent`` or ``Declared`` sheet back to ``Draft``, clearing its memo.
+
+	The lines it carries changed, so the status a client was told is no longer
+	true. Only a sheet claiming ``Sent`` or ``Declared`` is touched; a cancelled
+	document and every other status are left exactly as they are, and ``Draft``
+	stays ``Draft``. Writing the parent is an aggregate transition, so it is
+	gated like the promotion and the withdrawal: the caller must hold one of
+	:data:`AGGREGATE_ROLES` and the ``write`` permission on this very sheet, and
+	both are checked before anything is written. Returns the resulting status,
+	``None`` when there is no sheet.
+	"""
+
+	if not timesheet:
+		return None
+
+	row = (
+		frappe.db.get_value(
+			TIMESHEET_DOCTYPE, timesheet, ["status", "docstatus"], as_dict=True
+		)
+		or {}
+	)
+	status = row.get("status")
+	if row.get("docstatus") == 2 or status not in (LINE_STATUS_SENT, LINE_STATUS_DECLARED):
+		return status
+
+	frappe.only_for(AGGREGATE_ROLES)
+	frappe.has_permission(TIMESHEET_DOCTYPE, "write", doc=timesheet, throw=True)
+
+	frappe.db.set_value(
+		TIMESHEET_DOCTYPE,
+		timesheet,
+		{"status": LINE_STATUS_DRAFT, PRE_DECLARED_STATUS_FIELD: None},
+	)
+	return LINE_STATUS_DRAFT
+
+
 def reconcile_timesheet_detail_statuses(doc, method=None) -> None:
 	"""Rewrite every line status of ``doc`` from its declaration and its status.
 
@@ -400,4 +731,21 @@ def install_custom_field(create_custom_fields=None) -> None:
 
 	create_custom_fields(
 		{TIMESHEET_DETAIL_DOCTYPE: [timesheet_detail_field()]}, ignore_validate=True
+	)
+
+
+def install_pre_declared_field(create_custom_fields=None) -> None:
+	"""Create the technical ``pre_declared_status`` field on ``Timesheet``.
+
+	Same installation path as the line field: ``create_custom_fields`` upserts by
+	``(dt, fieldname)``, so a site that already carries the record keeps it as it
+	is and a second call adds nothing. No network call, no ERPNext change, and no
+	column dropped — the field is added, never rewritten.
+	"""
+
+	if create_custom_fields is None:
+		from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields(
+		{TIMESHEET_DOCTYPE: [timesheet_pre_declared_field()]}, ignore_validate=True
 	)

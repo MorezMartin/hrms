@@ -190,8 +190,14 @@ doc_events = {
 	"Timesheet": {
 		"validate": [
 			"hrms.hr.utils.validate_active_employee",
+			"hrms.hr.doctype.dpae.line_status.settle_timesheet_lines",
 			"hrms.hr.doctype.dpae.line_status.reconcile_timesheet_detail_statuses",
 		],
+	},
+	"Timesheet Detail": {
+		"validate": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
+		"after_insert": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
+		"on_trash": "hrms.hr.doctype.dpae.line_status.settle_direct_detail_change",
 	},
 	"Payment Entry": {
 		"on_submit": "hrms.hr.doctype.expense_claim.expense_claim.update_payment_for_expense_claim",

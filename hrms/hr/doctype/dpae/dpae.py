@@ -94,7 +94,10 @@ from frappe.utils import get_datetime, getdate, nowdate
 
 from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
 from hrms.hr.doctype.dpae.line_status import (
+	AGGREGATE_ROLES,
+	PRE_DECLARED_STATUS_FIELD,
 	reset_detail_status,
+	restorable_status,
 	sheet_lines,
 	sync_detail_status,
 	uncovered_lines,
@@ -123,12 +126,14 @@ CONFIG_ROLES = ("HR Manager", "System Manager")
 #: reaches that path: :func:`confirm_declaration` is not whitelisted.
 CONFIRMATION_ROLES = ("HR Manager", "System Manager")
 
-#: Roles allowed to move the parent aggregate — promotion to ``Declared`` as well
-#: as withdrawal — on top of the ``write`` permission of the very timesheet. The
-#: list follows the confirmation roles and adds ``HR User``, who may record a
-#: declaration but cannot confirm one: moving the aggregate of a sheet they work
-#: on is their business, granting ``Déclaré`` is not.
-AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")
+#: ``AGGREGATE_ROLES`` — the roles that may move the parent aggregate: promotion
+#: to ``Declared`` as well as withdrawal, on top of the ``write`` permission of
+#: the very timesheet — is imported from
+#: :mod:`hrms.hr.doctype.dpae.line_status`, where the invalidation hook that
+#: writes the same parent also lives, so the list exists once. It follows the
+#: confirmation roles and adds ``HR User``, who may record a declaration but
+#: cannot confirm one: moving the aggregate of a sheet they work on is their
+#: business, granting ``Déclaré`` is not.
 
 #: The savepoint :func:`confirm_declaration` opens around its save, the
 #: projection of that save and the promotion that follows. Any exception rolls
@@ -137,10 +142,10 @@ AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")
 #: releases it.
 CONFIRMATION_SAVEPOINT = "dpae_declaration_confirmation"
 
-#: The one Timesheet status :func:`sync_timesheet_declared_status` may write, and
-#: the one :func:`withdraw_timesheet_declared_status` may take back.
+#: The one Timesheet status :func:`sync_timesheet_declared_status` may write. A
+#: withdrawal takes it back to whatever
+#: :func:`hrms.hr.doctype.dpae.line_status.restorable_status` restores.
 TIMESHEET_DECLARED_STATUS = "Declared"
-TIMESHEET_DRAFT_STATUS = "Draft"
 
 #: Timesheet statuses the transition must never overwrite: the work is cancelled,
 #: already billed or closed. A cancelled document is also caught by ``docstatus``.
@@ -1138,6 +1143,10 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	current = sheet.get("status")
 	if sheet.get("docstatus") == 2 or current in TIMESHEET_LOCKED_STATUSES:
 		return current
+	if current == TIMESHEET_DECLARED_STATUS:
+		# Already promoted: rewriting it would overwrite the status memorised by
+		# the promotion that produced it, and lose what a withdrawal restores.
+		return current
 	lines = (
 		frappe.db.get_all(
 			"Timesheet Detail",
@@ -1163,7 +1172,17 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	if any(statuses.get(name) != STATUS_DECLARED for name in line_names):
 		return current
 
-	frappe.db.set_value("Timesheet", timesheet, "status", TIMESHEET_DECLARED_STATUS)
+	frappe.db.set_value(
+		"Timesheet",
+		timesheet,
+		{
+			"status": TIMESHEET_DECLARED_STATUS,
+			# The status this sheet carried before the aggregate: memorised so a
+			# withdrawal can restore it — ``Sent`` in particular — as long as no
+			# line changed in between. The line-change hook clears it otherwise.
+			PRE_DECLARED_STATUS_FIELD: current,
+		},
+	)
 	return TIMESHEET_DECLARED_STATUS
 
 
@@ -1189,16 +1208,28 @@ def withdraw_timesheet_declared_status(timesheet: str, *, undeclared_details=())
 	sheet nor its lines change.
 
 	A cancelled document, and a sheet that is cancelled, billed or completed, is
-	left exactly as it is. The withdrawal returns the sheet to ``Draft`` and not
-	to a previous status: the aggregate never stored one, and ``Declared`` is the
-	only status it ever wrote. Returns the resulting status, ``None`` when there
-	was nothing to do.
+	left exactly as it is. Otherwise the withdrawal restores the status the
+	promotion memorised in ``pre_declared_status`` — ``Sent`` reinstated over a
+	sheet nobody touched since, ``Draft`` for a sheet that was a draft — through
+	:func:`hrms.hr.doctype.dpae.line_status.restorable_status`, which answers a
+	valid status of the vocabulary other than ``Declared`` and the closed
+	states: those are the ones a promotion can have memorised. The
+	memorisation is cleared once it has served, so the next promotion records the
+	status afresh, and a sheet whose lines changed since the promotion no longer
+	carries one — the line-change hook cleared it, and the withdrawal answers
+	``Draft``. Returns the resulting status, ``None`` when there was nothing to
+	do.
 	"""
 
 	if not timesheet:
 		return None
 
-	sheet = frappe.db.get_value("Timesheet", timesheet, ["status", "docstatus"], as_dict=True)
+	sheet = frappe.db.get_value(
+		"Timesheet",
+		timesheet,
+		["status", "docstatus", PRE_DECLARED_STATUS_FIELD],
+		as_dict=True,
+	)
 	if not sheet:
 		return None
 	current = sheet.get("status")
@@ -1214,5 +1245,10 @@ def withdraw_timesheet_declared_status(timesheet: str, *, undeclared_details=())
 	frappe.only_for(AGGREGATE_ROLES)
 	frappe.has_permission("Timesheet", "write", doc=timesheet, throw=True)
 
-	frappe.db.set_value("Timesheet", timesheet, "status", TIMESHEET_DRAFT_STATUS)
-	return TIMESHEET_DRAFT_STATUS
+	restored = restorable_status(sheet.get(PRE_DECLARED_STATUS_FIELD))
+	frappe.db.set_value(
+		"Timesheet",
+		timesheet,
+		{"status": restored, PRE_DECLARED_STATUS_FIELD: None},
+	)
+	return restored

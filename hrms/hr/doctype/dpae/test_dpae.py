@@ -30,6 +30,7 @@ from hrms.hr.doctype.dpae.dpae import (
 	create_from_timesheet_detail,
 	generate_test_xml,
 	sync_timesheet_declared_status,
+	withdraw_timesheet_declared_status,
 )
 from hrms.tests.utils import HRMSTestSuite
 
@@ -297,4 +298,56 @@ class TestDPAE(HRMSTestSuite):
 		self.assertEqual(
 			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "status"),
 			"Declared",
+		)
+
+	def test_the_timesheet_memorises_the_status_before_the_declaration(self):
+		meta = frappe.get_meta("Timesheet")
+		self.assertTrue(meta.has_field("pre_declared_status"))
+
+		field = meta.get_field("pre_declared_status")
+		self.assertEqual(field.fieldtype, "Select")
+		self.assertEqual(field.read_only, 1)
+		self.assertEqual(field.no_copy, 1)
+		self.assertEqual(field.hidden, 1)
+		self.assertEqual(
+			field.options.split("\n"),
+			[
+				"Draft",
+				"Sent",
+				"Declared",
+				"Submitted",
+				"Billed",
+				"Payslip",
+				"Completed",
+				"Cancelled",
+			],
+		)
+
+	def test_a_sent_timesheet_is_restored_when_its_declaration_leaves(self):
+		"""The declaration cycle memorises ``Sent`` and puts it back on withdrawal."""
+
+		doc = self.complete()
+		frappe.db.set_value("Timesheet", self.timesheet.name, "status", "Sent")
+
+		confirm_declaration(doc.name, DECLARATION_CONFIRMATION)
+
+		self.assertEqual(
+			frappe.db.get_value("Timesheet", self.timesheet.name, "status"), "Declared"
+		)
+		self.assertEqual(
+			frappe.db.get_value("Timesheet", self.timesheet.name, "pre_declared_status"),
+			"Sent",
+		)
+
+		self.assertEqual(
+			withdraw_timesheet_declared_status(
+				self.timesheet.name, undeclared_details=(self.timesheet_detail,)
+			),
+			"Sent",
+		)
+		self.assertEqual(
+			frappe.db.get_value("Timesheet", self.timesheet.name, "status"), "Sent"
+		)
+		self.assertIsNone(
+			frappe.db.get_value("Timesheet", self.timesheet.name, "pre_declared_status")
 		)

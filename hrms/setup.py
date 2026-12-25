@@ -8,7 +8,10 @@ from frappe.desk.page.setup_wizard.install_fixtures import (
 from frappe.desk.page.setup_wizard.setup_wizard import make_records
 from frappe.permissions import add_permission, update_permission_property
 
-from hrms.hr.doctype.dpae.line_status import timesheet_detail_field
+from hrms.hr.doctype.dpae.line_status import (
+	timesheet_detail_field,
+	timesheet_pre_declared_field,
+)
 from hrms.overrides.company import delete_company_fixtures
 from hrms.subscription_utils import is_new_hr_site, set_hrms_as_default_app
 
@@ -335,6 +338,7 @@ def get_custom_fields():
 				"read_only": 1,
 				"insert_after": "column_break_3",
 			},
+			timesheet_pre_declared_field(),
 		],
 		"Timesheet Detail": [timesheet_detail_field()],
 		"Terms and Conditions": [

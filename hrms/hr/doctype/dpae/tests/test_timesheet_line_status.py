@@ -55,6 +55,19 @@ its projection, and releases its savepoint when it succeeds.
 ``RefusedSaveRedControlTest`` executes the ``dpae`` module of ``425bd483`` under
 the same double and shows the refused draft stayed in the table there, with no
 savepoint release at all.
+
+The ``Sent`` cycle closes the aggregate: ``PreDeclaredFieldTest`` covers the
+technical ``pre_declared_status`` field and its idempotent patch,
+``SentRestorationTest`` the status memorised at promotion and restored at
+withdrawal, ``LineChangeInvalidationTest`` the invalidation a business change
+forces — and the nothing an unchanged re-save forces — and
+``DeclaredLineEditRefusedTest`` / ``DirectDetailHookTest`` the refusal of a line
+a ``Déclaré`` declaration already covers, through the sheet hook as well as
+through the ``Timesheet Detail`` doc_events. ``SentCycleRedControlTest`` executes
+the ``line_status`` and ``dpae`` modules of ``dd535db`` under the same double and
+shows none of it existed there: no field, no memo, a withdrawal answering
+``Draft`` over a sheet that was ``Sent``, and a business change accepted on a
+sheet claiming ``Sent``.
 """
 
 from __future__ import annotations
@@ -85,6 +98,9 @@ LINE_STATUS_PATH = os.path.join(REPO_ROOT, "hrms", "hr", "doctype", "dpae", "lin
 PATCH_PATH = os.path.join(
 	REPO_ROOT, "hrms", "patches", "v16_0", "add_status_to_timesheet_detail.py"
 )
+PRE_DECLARED_PATCH_PATH = os.path.join(
+	REPO_ROOT, "hrms", "patches", "v16_0", "add_pre_declared_status_to_timesheet.py"
+)
 
 #: The commit this package builds on: the former ``dpae_status`` model.
 BASE_COMMIT = "e94ebb611a0e715c74e1918e21a2c0f76546a0b2"
@@ -98,6 +114,9 @@ PRE_AGGREGATE_COMMIT = "c2c3efe79eeebb737c3080849758681dcb934860"
 #: The commit of this package before the pre-persistence gate and the savepoint
 #: release: a draft refused on a ``Declared`` sheet stayed in the table.
 PRE_SAVEPOINT_COMMIT = "425bd483634b81cb0ff85bc2248a015aac2d9f5b"
+#: The commit of this package before the ``Sent`` cycle: no memorised status, no
+#: line-change invalidation and no refusal of a declared line edit.
+PRE_SENT_COMMIT = "dd535dbed70437129fcc03d05d194cdb99f04123"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -291,9 +310,11 @@ class FieldSchemaTest(LineStatusTestCase):
 	def test_the_hrms_setup_installs_the_field(self):
 		source = source_of(SETUP_PATH)
 		self.assertIn('"Timesheet Detail": [timesheet_detail_field()]', source)
-		self.assertIn(
-			"from hrms.hr.doctype.dpae.line_status import timesheet_detail_field", source
-		)
+		self.assertIn("timesheet_detail_field,", source)
+		self.assertIn("timesheet_pre_declared_field,", source)
+		# ... and the technical field sits in the ``Timesheet`` list itself.
+		timesheet_block = source.split('"Timesheet": [', 1)[1].split('"Timesheet Detail"', 1)[0]
+		self.assertIn("timesheet_pre_declared_field()", timesheet_block)
 
 	def test_the_patch_is_registered_after_the_model_sync(self):
 		patches = source_of(PATCHES_PATH)
@@ -596,9 +617,37 @@ class ClientCannotForceTest(LineStatusTestCase):
 		self.assertEqual(self.stored_line_status(SECOND_DETAIL), "Draft")
 
 	def test_the_native_docstatus_is_not_used_as_a_status(self):
+		"""The line status is derived from the sheet's status, never from a docstatus.
+
+		The parent's ``docstatus`` may guard a write — a cancelled sheet is left
+		alone — but the value projected on a line never reads one.
+		"""
+
 		self.confirmed()
 		self.assertNotIn("docstatus", self.line())
-		self.assertNotIn("docstatus", source_of(LINE_STATUS_PATH))
+
+		tree = ast.parse(source_of(LINE_STATUS_PATH))
+		functions = {
+			node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+		}
+		for name in (
+			"expected_line_status",
+			"line_status",
+			"sync_detail_status",
+			"reset_detail_status",
+			"reconcile_timesheet_detail_statuses",
+			"backfill_detail_statuses",
+		):
+			with self.subTest(function=name):
+				identifiers = {
+					node.id for node in ast.walk(functions[name]) if isinstance(node, ast.Name)
+				}
+				attributes = {
+					node.attr
+					for node in ast.walk(functions[name])
+					if isinstance(node, ast.Attribute)
+				}
+				self.assertNotIn("docstatus", identifiers | attributes)
 
 	def test_a_fully_proven_sheet_may_be_declared(self):
 		self.confirmed()
@@ -1019,10 +1068,14 @@ class PromotionPermissionTest(LineStatusTestCase):
 		self.assertEqual(self.sheet()["status"], "Draft")
 
 	def test_the_aggregate_roles_cover_both_transitions(self):
-		"""One tuple gates promotion and withdrawal: they cannot drift apart."""
+		"""One tuple gates promotion, withdrawal and invalidation: no drift."""
 
-		source = source_of(CONTROLLER_PATH)
-		self.assertIn('AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")', source)
+		self.assertIn(
+			'AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")',
+			source_of(LINE_STATUS_PATH),
+		)
+		self.assertIn("AGGREGATE_ROLES", source_of(CONTROLLER_PATH))
+		self.assertIs(self.controller.AGGREGATE_ROLES, self.line_status.AGGREGATE_ROLES)
 		self.assertEqual(
 			self.controller.AGGREGATE_ROLES, ("HR User", "HR Manager", "System Manager")
 		)
@@ -2065,6 +2118,594 @@ class RefusedSaveRedControlTest(LineStatusTestCase):
 		# refused promotion back, not an exception raised by its own save.
 		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Déclaré")
 		self.assertEqual(self.sheet()["status"], "Draft")
+
+
+class SentCycleTestCase(LineStatusTestCase):
+	"""Shared fixtures for the ``Sent`` cycle.
+
+	The validate hook receives a ``Timesheet`` the way Frappe hands it one: a
+	mapping whose ``time_logs`` are the grid being saved. :meth:`row` copies a
+	stored line so a test can change one column, as the desk would.
+	"""
+
+	def sheet_doc(self, status="Sent", rows=None, memo=None, name=harness.TIMESHEET):
+		details = [harness.DETAIL] if rows is None else list(rows)
+		return harness._dict(
+			name=name,
+			status=status,
+			docstatus=0,
+			pre_declared_status=memo,
+			time_logs=[self.row(detail) for detail in details],
+		)
+
+	def row(self, detail=harness.DETAIL, **overrides):
+		row = dict(self.store.tables["Timesheet Detail"][detail])
+		row.update(overrides)
+		return harness._dict(row)
+
+	def settle(self, doc):
+		self.line_status.settle_timesheet_lines(doc)
+		return doc
+
+	def promote(self, status="Sent"):
+		"""A declared line promoted onto a sheet carrying ``status``."""
+
+		self.sheet()["status"] = status
+		self.declare()
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+		return self.sheet()
+
+	def withdraw(self, detail=harness.DETAIL):
+		return self.controller.withdraw_timesheet_declared_status(
+			harness.TIMESHEET, undeclared_details=(detail,)
+		)
+
+
+class PreDeclaredFieldTest(LineStatusTestCase):
+	"""The technical field that memorises the status before ``Declared``."""
+
+	def test_the_field_is_a_select_of_the_timesheet_statuses(self):
+		field = self.line_status.timesheet_pre_declared_field()
+		self.assertEqual(field["fieldname"], "pre_declared_status")
+		self.assertEqual(field["fieldtype"], "Select")
+		self.assertEqual(field["options"].split("\n"), TIMESHEET_STATUSES)
+
+	def test_the_field_is_server_owned_and_hidden_from_the_desk(self):
+		field = self.line_status.timesheet_pre_declared_field()
+		self.assertEqual(field["read_only"], 1)
+		self.assertEqual(field["no_copy"], 1)
+		self.assertEqual(field["hidden"], 1)
+		self.assertEqual(field["print_hide"], 1)
+
+	def test_the_field_carries_no_default(self):
+		"""Nothing memorised is the normal state: a default would invent one."""
+
+		self.assertNotIn("default", self.line_status.timesheet_pre_declared_field())
+
+	def test_every_call_returns_a_fresh_definition(self):
+		first = self.line_status.timesheet_pre_declared_field()
+		first["hidden"] = 0
+		self.assertEqual(self.line_status.timesheet_pre_declared_field()["hidden"], 1)
+
+	def test_the_installation_creates_it_on_the_timesheet_only(self):
+		self.line_status.install_pre_declared_field()
+		self.assertEqual(
+			list(self.store.custom_fields), [("Timesheet", "pre_declared_status")]
+		)
+		self.assertTrue(self.store.custom_field_calls[0]["ignore_validate"])
+
+	def test_a_second_installation_adds_nothing(self):
+		self.line_status.install_pre_declared_field()
+		first = dict(self.store.custom_fields[("Timesheet", "pre_declared_status")])
+		self.line_status.install_pre_declared_field()
+		second = self.store.custom_fields[("Timesheet", "pre_declared_status")]
+		self.assertEqual(len(self.store.custom_fields), 1)
+		self.assertEqual(first, second)
+
+	def test_the_installation_makes_no_network_call(self):
+		# ``socket`` is closed in setUp: this only passes because nothing opens one.
+		self.line_status.install_pre_declared_field()
+		self.assertEqual(len(self.store.custom_fields), 1)
+
+	def test_the_patch_is_registered_after_the_model_sync(self):
+		patches = source_of(PATCHES_PATH)
+		lines = [line.strip() for line in patches.splitlines()]
+		self.assertIn("hrms.patches.v16_0.add_pre_declared_status_to_timesheet", lines)
+		post_model_sync = patches.split("[post_model_sync]", 1)[1]
+		self.assertIn(
+			"hrms.patches.v16_0.add_pre_declared_status_to_timesheet", post_model_sync
+		)
+		self.assertLess(
+			post_model_sync.index("add_status_to_timesheet_detail"),
+			post_model_sync.index("add_pre_declared_status_to_timesheet"),
+		)
+
+	def test_the_patch_installs_the_field_only(self):
+		tree = ast.parse(source_of(PRE_DECLARED_PATCH_PATH))
+		calls = [
+			node.func.id
+			for node in ast.walk(tree)
+			if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+		]
+		self.assertEqual(calls, ["install_pre_declared_field"])
+
+	def test_the_patch_reaches_no_network_and_no_erpnext(self):
+		source = source_of(PRE_DECLARED_PATCH_PATH)
+		for forbidden_module in ("urllib", "requests", "http", "socket", "erpnext"):
+			with self.subTest(module=forbidden_module):
+				self.assertNotIn(forbidden_module, source)
+
+	def test_the_patch_drops_no_column_and_deletes_no_row(self):
+		lowered = source_of(PRE_DECLARED_PATCH_PATH).lower()
+		for destructive in ("drop column", "drop_column", "delete_doc", "truncate", "db.delete"):
+			with self.subTest(statement=destructive):
+				self.assertNotIn(destructive, lowered)
+
+
+class SentRestorationTest(SentCycleTestCase):
+	"""``Sent`` is restored when nothing invalidated it, ``Draft`` otherwise."""
+
+	def test_the_promotion_memorises_the_sent_status(self):
+		sheet = self.promote("Sent")
+		self.assertEqual(sheet["status"], "Declared")
+		self.assertEqual(sheet["pre_declared_status"], "Sent")
+
+	def test_a_withdrawal_restores_sent(self):
+		self.promote("Sent")
+		self.assertEqual(self.withdraw(), "Sent")
+		self.assertEqual(self.sheet()["status"], "Sent")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_a_withdrawal_restores_draft_for_a_draft_sheet(self):
+		self.promote("Draft")
+		self.assertEqual(self.withdraw(), "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_the_withdrawn_line_can_read_the_restored_status(self):
+		self.promote("Sent")
+		self.withdraw()
+		self.assertEqual(self.line_status.reset_detail_status(harness.DETAIL), "Sent")
+
+	def test_a_re_promotion_does_not_overwrite_the_memorised_status(self):
+		self.promote("Sent")
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+		self.assertEqual(self.sheet()["pre_declared_status"], "Sent")
+
+	def test_deleting_the_declaration_restores_sent(self):
+		self.promote("Sent")
+		doc = self.store.get_doc(
+			harness.DPAE_DOCTYPE, next(iter(self.store.tables[harness.DPAE_DOCTYPE]))
+		)
+		self.delete_declaration(doc)
+		self.assertEqual(self.sheet()["status"], "Sent")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+		self.assertEqual(self.stored_line_status(), "Sent")
+
+	def test_a_moved_declaration_restores_sent(self):
+		"""The declaration leaves one line: the sheet's own lines were not edited."""
+
+		self.add_line()
+		self.declare(harness.DETAIL)
+		moved = self.declare(SECOND_DETAIL)
+		self.sheet()["status"] = "Sent"
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+
+		# The declaration now describes another line: it leaves ``SECOND_DETAIL``.
+		self.store.tables[harness.DPAE_DOCTYPE][moved.name]["timesheet_detail"] = harness.DETAIL
+
+		self.assertEqual(self.withdraw(SECOND_DETAIL), "Sent")
+		self.assertEqual(self.sheet()["status"], "Sent")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_a_status_a_promotion_cannot_have_memorised_is_never_restored(self):
+		for prior in (None, "", "Declared", "Billed", "Completed", "Cancelled", "nonsense"):
+			with self.subTest(prior=prior):
+				self.assertEqual(self.line_status.restorable_status(prior), "Draft")
+
+	def test_every_valid_status_the_promotion_can_memorise_is_restored(self):
+		for prior in ("Draft", "Sent", "Submitted", "Payslip"):
+			with self.subTest(prior=prior):
+				self.assertEqual(self.line_status.restorable_status(prior), prior)
+
+
+class LineChangeInvalidationTest(SentCycleTestCase):
+	"""A business change invalidates ``Sent``; an unchanged re-save does not."""
+
+	def test_a_business_change_invalidates_sent(self):
+		doc = self.sheet_doc("Sent", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+		self.assertIsNone(doc.pre_declared_status)
+
+	def test_an_added_line_invalidates_declared(self):
+		"""A declared line cannot change, so the added row is what invalidates."""
+
+		doc = self.sheet_doc("Declared", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL), harness._dict(hours=3.0)]
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+		self.assertIsNone(doc.pre_declared_status)
+
+	def test_an_unchanged_resave_invalidates_nothing(self):
+		doc = self.sheet_doc("Sent", memo="Sent")
+		self.settle(doc)
+		self.assertEqual(doc.status, "Sent")
+		self.assertEqual(doc.pre_declared_status, "Sent")
+
+	def test_technical_columns_and_the_derived_status_invalidate_nothing(self):
+		"""What a save rewrites on its own — the projection — is not a change."""
+
+		doc = self.sheet_doc("Sent", memo="Sent")
+		doc.time_logs[0].status = "Draft"
+		doc.time_logs[0].modified = "2026-12-25 00:00:00"
+		doc.time_logs[0].modified_by = "desk@example.com"
+		doc.time_logs[0].idx = 7
+		doc.time_logs[0].docstatus = 2
+		self.settle(doc)
+		self.assertEqual(doc.status, "Sent")
+
+	def test_adding_a_line_invalidates_sent(self):
+		doc = self.sheet_doc("Sent", memo="Sent")
+		doc.time_logs.append(harness._dict(hours=1.0))
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+		self.assertIsNone(doc.pre_declared_status)
+
+	def test_removing_a_line_invalidates_sent(self):
+		self.add_line()
+		doc = self.sheet_doc("Sent", memo="Sent", rows=[harness.DETAIL])
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+
+	def test_a_draft_sheet_keeps_its_status(self):
+		doc = self.sheet_doc("Draft")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+
+	def test_a_billed_sheet_is_not_downgraded(self):
+		"""Only ``Sent`` and ``Declared`` claims are invalidated."""
+
+		doc = self.sheet_doc("Billed")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.settle(doc)
+		self.assertEqual(doc.status, "Billed")
+
+	def test_the_previous_document_frappe_hands_over_wins_over_the_table(self):
+		"""``get_doc_before_save()`` is the primary source, the table the fallback."""
+
+		self.line()["hours"] = 9.5  # the table is out of step with the document
+		previous = self.sheet_doc("Sent", memo="Sent")
+		previous.time_logs = [self.row(harness.DETAIL, hours=2.0)]
+
+		doc = harness._dict(
+			name=harness.TIMESHEET, status="Sent", pre_declared_status="Sent"
+		)
+		doc.time_logs = [self.row(harness.DETAIL, hours=2.0)]
+		doc.get_doc_before_save = lambda: previous
+		self.settle(doc)
+
+		self.assertEqual(doc.status, "Sent")
+
+	def test_the_table_is_the_fallback_when_no_previous_document_is_offered(self):
+		doc = self.sheet_doc("Sent", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+
+	def test_another_sheet_lines_are_not_compared(self):
+		"""The fallback reads the rows of this sheet, not of its neighbour."""
+
+		doc = self.sheet_doc(
+			"Sent", memo="Sent", name=harness.OTHER_TIMESHEET, rows=[harness.OTHER_DETAIL]
+		)
+		self.settle(doc)
+		self.assertEqual(doc.status, "Sent")
+
+
+class DeclaredLineEditRefusedTest(SentCycleTestCase):
+	"""A line a ``Déclaré`` declaration covers is frozen until a withdrawal."""
+
+	def declared_sheet(self, status="Declared"):
+		self.declare()
+		self.sheet()["status"] = status
+		self.sheet()["pre_declared_status"] = "Sent"
+		return status
+
+	def test_a_business_change_is_refused(self):
+		self.declared_sheet()
+		doc = self.sheet_doc("Declared", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.settle(doc)
+		self.assertIn(harness.DETAIL, str(raised.exception))
+
+	def test_the_refusal_covers_a_sent_sheet_as_well(self):
+		self.declared_sheet("Sent")
+		doc = self.sheet_doc("Sent", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		with self.assertRaises(harness.ValidationError):
+			self.settle(doc)
+
+	def test_the_refusal_writes_nothing_anywhere(self):
+		self.declared_sheet()
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+		before_declarations = {
+			name: dict(row) for name, row in self.store.tables[harness.DPAE_DOCTYPE].items()
+		}
+
+		doc = self.sheet_doc("Declared", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		with self.assertRaises(harness.ValidationError):
+			self.settle(doc)
+
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line(), before_line)
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE], before_declarations)
+
+	def test_the_declaration_status_is_not_changed_automatically(self):
+		self.declared_sheet()
+		doc = self.sheet_doc("Declared", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		with self.assertRaises(harness.ValidationError):
+			self.settle(doc)
+		self.assertEqual(
+			[row.get("status") for row in self.store.tables[harness.DPAE_DOCTYPE].values()],
+			["Déclaré"],
+		)
+
+	def test_the_message_quotes_the_line_but_no_value(self):
+		self.declared_sheet()
+		doc = self.sheet_doc("Declared", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9876.5)]
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.settle(doc)
+		message = str(raised.exception)
+		self.assertIn(harness.DETAIL, message)
+		self.assertNotIn("9876.5", message)
+
+	def test_removing_a_declared_line_is_refused(self):
+		self.add_line()
+		self.declare(SECOND_DETAIL)
+		self.sheet()["status"] = "Declared"
+
+		doc = self.sheet_doc("Declared", rows=[harness.DETAIL])
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.settle(doc)
+		self.assertIn(SECOND_DETAIL, str(raised.exception))
+		self.assertIn(SECOND_DETAIL, self.store.tables["Timesheet Detail"])
+
+	def test_an_unchanged_resave_of_a_declared_sheet_is_accepted(self):
+		self.declared_sheet()
+		doc = self.sheet_doc("Declared", memo="Sent")
+		self.settle(doc)
+		self.assertEqual(doc.status, "Declared")
+		self.assertEqual(doc.pre_declared_status, "Sent")
+
+	def test_a_change_to_an_undeclared_line_downgrades_instead(self):
+		"""The sheet is not frozen wholesale: only the declared line is."""
+
+		self.add_line()
+		self.declare(harness.DETAIL)
+		self.sheet()["status"] = "Declared"
+		doc = self.sheet_doc(
+			"Declared", memo="Sent", rows=[harness.DETAIL, SECOND_DETAIL]
+		)
+		doc.time_logs[1] = self.row(SECOND_DETAIL, hours=7.0)
+
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+		self.assertIsNone(doc.pre_declared_status)
+
+
+class DirectDetailHookTest(SentCycleTestCase):
+	"""A row saved on its own obeys the same rules, through the doc_events."""
+
+	def test_the_hooks_are_registered_on_the_detail_doctype(self):
+		source = source_of(HOOKS_PATH)
+		block = source.split('"Timesheet Detail": {', 1)[1].split("},", 1)[0]
+		for event in ("validate", "after_insert", "on_trash"):
+			with self.subTest(event=event):
+				self.assertIn(event, block)
+		self.assertIn("line_status.settle_direct_detail_change", block)
+
+	def test_the_sheet_hook_runs_before_the_projection(self):
+		source = source_of(HOOKS_PATH)
+		timesheet_block = source.split('"Timesheet": {', 1)[1].split("},", 1)[0]
+		self.assertLess(
+			timesheet_block.index("settle_timesheet_lines"),
+			timesheet_block.index("reconcile_timesheet_detail_statuses"),
+		)
+
+	def test_a_declared_line_cannot_be_saved_directly(self):
+		self.declare()
+		self.sheet()["status"] = "Declared"
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+
+		with self.assertRaises(harness.ValidationError):
+			self.line_status.settle_direct_detail_change(
+				self.row(harness.DETAIL, hours=9.5)
+			)
+
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.line(), before_line)
+
+	def test_an_undeclared_line_on_a_sent_sheet_downgrades_it(self):
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.line_status.settle_direct_detail_change(
+			harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
+		)
+
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_a_declared_sheet_is_downgraded_by_an_undeclared_row(self):
+		self.add_line()
+		self.declare(harness.DETAIL)
+		self.sheet()["status"] = "Declared"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.line_status.settle_direct_detail_change(
+			harness._dict(name=SECOND_DETAIL, parent=harness.TIMESHEET)
+		)
+
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+
+	def test_a_fresh_row_downgrades_its_sheet(self):
+		self.sheet()["status"] = "Sent"
+		self.line_status.settle_direct_detail_change(harness._dict(parent=harness.TIMESHEET))
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_parent_write_needs_the_aggregate_roles(self):
+		self.sheet()["status"] = "Sent"
+		before_sheet = dict(self.sheet())
+		self.store.session_roles = {"Sales User"}
+
+		with self.assertRaises(harness.PermissionError):
+			self.line_status.settle_direct_detail_change(
+				harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
+			)
+
+		self.assertEqual(self.sheet(), before_sheet)
+
+	def test_the_parent_write_needs_the_timesheet_permission(self):
+		self.sheet()["status"] = "Sent"
+		before_sheet = dict(self.sheet())
+		self.store.session_roles = {"HR User"}
+		self.refuse_timesheet_write()
+
+		with self.assertRaises(harness.PermissionError):
+			self.line_status.settle_direct_detail_change(
+				harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
+			)
+
+		self.assertEqual(self.sheet(), before_sheet)
+
+	def test_a_structurally_cancelled_sheet_is_left_alone(self):
+		self.sheet()["status"] = "Declared"
+		self.sheet()["docstatus"] = 2
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.line_status.settle_direct_detail_change(
+			harness._dict(name=harness.DETAIL, parent=harness.TIMESHEET)
+		)
+
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertEqual(self.sheet()["pre_declared_status"], "Sent")
+		self.assertEqual(self.sheet()["docstatus"], 2)
+
+	def test_a_row_without_parent_writes_nothing(self):
+		self.assertIsNone(self.line_status.downgrade_timesheet_status(None))
+		self.assertIsNone(self.line_status.downgrade_timesheet_status(""))
+
+
+class SentCycleRedControlTest(SentCycleTestCase):
+	"""The ``Sent`` cycle is new: at ``dd535db`` none of it existed.
+
+	The ``line_status`` and ``dpae`` modules of that commit are executed here,
+	from the commit itself and under the same double, so this is the behaviour
+	the package shipped and not a re-reading of its sources: no memorised status,
+	a withdrawal answering ``Draft`` over a sheet that was ``Sent``, and a
+	business change accepted on a sheet still claiming ``Sent``.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.base_line_status = load_source_module(
+			"line_status_pre_sent_under_test",
+			source_at_commit(PRE_SENT_COMMIT, "hrms/hr/doctype/dpae/line_status.py"),
+			LINE_STATUS_PATH,
+		)
+		cls.base_controller = load_source_module(
+			"dpae_pre_sent_under_test",
+			source_at_commit(PRE_SENT_COMMIT, "hrms/hr/doctype/dpae/dpae.py"),
+			CONTROLLER_PATH,
+		)
+
+	def test_the_base_had_no_memorised_status_at_all(self):
+		self.assertFalse(hasattr(self.base_line_status, "timesheet_pre_declared_field"))
+		self.assertFalse(hasattr(self.base_line_status, "restorable_status"))
+		self.assertTrue(hasattr(self.line_status, "timesheet_pre_declared_field"))
+		self.assertTrue(hasattr(self.line_status, "restorable_status"))
+
+	def test_the_base_had_no_line_change_hook(self):
+		self.assertFalse(hasattr(self.base_line_status, "settle_timesheet_lines"))
+		self.assertFalse(hasattr(self.base_line_status, "settle_direct_detail_change"))
+		self.assertTrue(hasattr(self.line_status, "settle_timesheet_lines"))
+
+	def test_the_base_accepted_a_business_change_on_a_sent_sheet(self):
+		base_doc = self.sheet_doc("Sent", memo="Sent")
+		base_doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.base_line_status.reconcile_timesheet_detail_statuses(base_doc)
+		self.assertEqual(base_doc.status, "Sent")
+
+		doc = self.sheet_doc("Sent", memo="Sent")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.settle(doc)
+		self.assertEqual(doc.status, "Draft")
+
+	def test_the_base_promotion_memorised_nothing(self):
+		self.use_controller(self.base_controller.DPAE)
+		self.declare()
+		self.sheet()["status"] = "Sent"
+		self.base_controller.sync_timesheet_declared_status(harness.TIMESHEET)
+
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertIsNone(self.sheet().get("pre_declared_status"))
+
+	def test_the_base_withdrawal_answered_draft_for_a_sent_sheet(self):
+		self.use_controller(self.base_controller.DPAE)
+		self.declare()
+		self.sheet()["status"] = "Sent"
+		self.base_controller.sync_timesheet_declared_status(harness.TIMESHEET)
+		# The state a fixed promotion would leave behind: the memo is set, the
+		# base simply never reads it.
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.assertEqual(
+			self.base_controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			),
+			"Draft",
+		)
+
+	def test_the_corrected_withdrawal_restores_sent_on_the_same_state(self):
+		self.declare()
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+
+		self.assertEqual(self.withdraw(), "Sent")
+		self.assertEqual(self.sheet()["status"], "Sent")
+
+	def test_the_base_allowed_a_declared_line_to_be_edited(self):
+		"""No refusal existed: the grid change reached the save unchallenged."""
+
+		self.declare()
+		self.sheet()["status"] = "Declared"
+
+		base_doc = self.sheet_doc("Declared")
+		base_doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		self.base_line_status.reconcile_timesheet_detail_statuses(base_doc)
+		self.assertEqual(base_doc.status, "Declared")
+
+		doc = self.sheet_doc("Declared")
+		doc.time_logs = [self.row(harness.DETAIL, hours=9.5)]
+		with self.assertRaises(harness.ValidationError):
+			self.settle(doc)
 
 
 if __name__ == "__main__":
