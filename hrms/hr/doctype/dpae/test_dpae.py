@@ -23,9 +23,13 @@ from erpnext.projects.doctype.timesheet.test_timesheet import make_timesheet
 from erpnext.setup.doctype.employee.test_employee import make_employee
 
 from hrms.hr.doctype.dpae.dpae import (
+	DECLARATION_CONFIRMATION,
+	STATUS_DECLARED,
 	STATUS_VALIDATED,
+	confirm_declaration,
 	create_from_timesheet_detail,
 	generate_test_xml,
+	sync_timesheet_declared_status,
 )
 from hrms.tests.utils import HRMSTestSuite
 
@@ -199,3 +203,50 @@ class TestDPAE(HRMSTestSuite):
 			create_from_timesheet_detail(self.timesheet_detail)
 		with self.assertRaises(frappe.PermissionError):
 			generate_test_xml(doc.name)
+
+	def test_the_linked_establishment_is_canonical_for_the_siret(self):
+		doc = self.complete()
+		other = self.make_etablissement(siret="98765432109876", nom="AUTRE")
+
+		doc.etablissement = other.name
+		with self.assertRaises(frappe.ValidationError) as raised:
+			doc.save()
+		message = str(raised.exception)
+		self.assertIn("siret", message)
+		self.assertIn("12345678901234", message)
+
+		self.assertEqual(
+			frappe.db.get_value("DPAE", doc.name, "etablissement"), self.etablissement.name
+		)
+
+		# A stored link cannot make a flow render the previous SIRET either.
+		frappe.db.set_value("DPAE", doc.name, "etablissement", other.name)
+		with self.assertRaises(frappe.ValidationError) as raised:
+			generate_test_xml(doc.name)
+		self.assertIn("siret", str(raised.exception))
+
+	def test_a_server_side_confirmation_declares_the_line_and_its_timesheet(self):
+		doc = self.complete()
+
+		self.assertEqual(confirm_declaration(doc.name, DECLARATION_CONFIRMATION), STATUS_DECLARED)
+		self.assertEqual(frappe.db.get_value("DPAE", doc.name, "status"), STATUS_DECLARED)
+		self.assertEqual(
+			sync_timesheet_declared_status(self.timesheet.name), "Declared"
+		)
+		self.assertEqual(frappe.db.get_value("Timesheet", self.timesheet.name, "status"), "Declared")
+
+	def test_a_plain_save_cannot_produce_the_declared_status(self):
+		doc = self.complete()
+		doc.status = STATUS_DECLARED
+
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+		self.assertEqual(frappe.db.get_value("DPAE", doc.name, "status"), STATUS_VALIDATED)
+
+	def test_a_billed_timesheet_is_not_declared(self):
+		doc = self.complete()
+		confirm_declaration(doc.name, DECLARATION_CONFIRMATION)
+		frappe.db.set_value("Timesheet", self.timesheet.name, "status", "Billed")
+
+		self.assertEqual(sync_timesheet_declared_status(self.timesheet.name), "Billed")
+		self.assertEqual(frappe.db.get_value("Timesheet", self.timesheet.name, "status"), "Billed")

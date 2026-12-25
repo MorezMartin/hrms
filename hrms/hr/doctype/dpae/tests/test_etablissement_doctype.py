@@ -17,6 +17,7 @@ line or a fixture.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
@@ -175,6 +176,30 @@ class EtablissementPermissionTest(EtablissementTestCase):
 		exporters = {perm["role"] for perm in self.permissions if perm.get("export")}
 		self.assertEqual(exporters, {"System Manager"})
 
+	def test_hr_manager_may_not_print_report_mail_or_share(self):
+		(perm,) = self.permissions_for("HR Manager")
+		for right in ("print", "report", "email", "share"):
+			with self.subTest(right=right):
+				self.assertFalse(perm.get(right))
+
+	def test_hr_user_may_not_print_report_mail_or_share(self):
+		(perm,) = self.permissions_for("HR User")
+		for right in ("print", "report", "email", "share"):
+			with self.subTest(right=right):
+				self.assertFalse(perm.get(right))
+
+	def test_the_secret_is_outside_every_permission_level_a_desk_role_holds(self):
+		# ``permlevel: 1`` is granted to System Manager alone, so no other role
+		# reaches the field even with a report or an export of its own.
+		field = next(
+			field
+			for field in harness.load_metadata(harness.ETABLISSEMENT_DOCTYPE)["fields"]
+			if field["fieldname"] == "motdepasse"
+		)
+		self.assertEqual(field.get("permlevel"), 1)
+		level_one = {perm["role"] for perm in self.permissions_for("System Manager", permlevel=1)}
+		self.assertEqual(level_one, {"System Manager"})
+
 
 class EtablissementPasswordStorageTest(EtablissementTestCase):
 	"""A ``Password`` field is masked in the row and encrypted aside."""
@@ -272,6 +297,59 @@ class EtablissementValidationTest(EtablissementTestCase):
 		with self.assertRaises(harness.ValidationError) as raised:
 			harness.insert_etablissement(self.store, siret="98765432109876", service="99")
 		self.assertIn("service", str(raised.exception))
+
+
+class EtablissementChangeTrackingTest(EtablissementTestCase):
+	"""``track_changes`` is off, and a ``Version`` payload could not leak anyway."""
+
+	def meta(self) -> dict:
+		return harness.load_metadata(harness.ETABLISSEMENT_DOCTYPE)
+
+	def test_track_changes_is_disabled(self):
+		self.assertEqual(self.meta()["track_changes"], 0)
+
+	def test_a_saved_establishment_writes_no_version_payload(self):
+		harness.insert_etablissement(self.store, siret="98765432109876")
+		self.assertEqual(self.store.versions, [])
+
+	def test_a_forced_version_payload_never_carries_the_secret(self):
+		# The metadata is the first guard; the second is that a version captures
+		# the stored row, where a Password field is masked. Both are checked, so
+		# re-enabling ``track_changes`` by accident would still not leak.
+		meta = self.store.metadata[harness.ETABLISSEMENT_DOCTYPE]
+		meta["track_changes"] = 1
+		try:
+			harness.insert_etablissement(self.store, siret="98765432109876")
+			versions = list(self.store.versions)
+		finally:
+			meta["track_changes"] = 0
+			self.store.versions.clear()
+		self.assertTrue(versions)
+		for version in versions:
+			self.assertEqual(version["ref_doctype"], harness.ETABLISSEMENT_DOCTYPE)
+			self.assertNotIn(harness.FICTIVE_PASSWORD, version["data"])
+			self.assertIn(harness.MASKED_PASSWORD, version["data"])
+
+	def test_no_prefill_payload_carries_the_secret(self):
+		rows = self.store.db.get_all(
+			harness.ETABLISSEMENT_DOCTYPE,
+			filters={"company": harness.COMPANY, "active": 1},
+			fields=["name", *CONTROLLER.PREFILL_FIELDS],
+		)
+		self.assertTrue(rows)
+		payload = json.dumps(rows, default=str)
+		self.assertNotIn(harness.FICTIVE_PASSWORD, payload)
+		self.assertNotIn("motdepasse", payload)
+
+	def test_the_password_field_is_not_copied(self):
+		field = next(
+			field
+			for field in self.meta()["fields"]
+			if field["fieldname"] == "motdepasse"
+		)
+		self.assertEqual(field.get("no_copy"), 1)
+		self.assertNotEqual(field.get("in_list_view"), 1)
+		self.assertNotEqual(field.get("in_standard_filter"), 1)
 
 
 if __name__ == "__main__":

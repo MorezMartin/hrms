@@ -8,11 +8,14 @@ Frappe double of :mod:`dpae_doctype_harness`:
     python3 -m unittest discover -s hrms/hr/doctype/dpae/tests -p 'test_*.py'
 
 Covered, as the contract requires: ``Declared`` belongs to the vocabulary and to
-the display, but only the future deposit-confirmation workflow may produce it. The
-internal ``sync_timesheet_declared_status`` moves the parent ``Timesheet`` to
-``Declared`` when **every** line carries a ``Déclaré`` DPAE, and leaves it
-untouched for a draft, a ``Validé``, a ``Test``, a line without a declaration or a
-partially covered timesheet. No whitelisted method offers the status.
+the display, and only a non-whitelisted server-side confirmation produces it
+(``confirm_declaration``, gated on the module's proof and on an HR Manager or
+System Manager; a plain save never reaches it). The internal
+``sync_timesheet_declared_status`` moves the parent ``Timesheet`` to ``Declared``
+when **every** line carries a ``Déclaré`` DPAE, and leaves it untouched for a
+draft, a ``Validé``, a ``Test``, a line without a declaration, a partially covered
+timesheet or a sheet that is cancelled, billed or completed — and only for a
+caller holding an HR role and the write permission on that timesheet.
 """
 
 from __future__ import annotations
@@ -166,6 +169,64 @@ class DeclaredNegativeTest(DeclaredTransitionTestCase):
 			CONTROLLER.sync_timesheet_declared_status("")
 		self.assertIn("timesheet", str(raised.exception))
 
+	def test_a_billed_timesheet_is_never_rewritten(self):
+		self.declare()
+		self.store.tables["Timesheet"][harness.TIMESHEET]["status"] = "Billed"
+		self.assertEqual(CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET), "Billed")
+		self.assertEqual(self.timesheet_status(), "Billed")
+
+	def test_a_completed_timesheet_is_never_rewritten(self):
+		self.declare()
+		self.store.tables["Timesheet"][harness.TIMESHEET]["status"] = "Completed"
+		self.assertEqual(CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET), "Completed")
+		self.assertEqual(self.timesheet_status(), "Completed")
+
+	def test_a_cancelled_timesheet_is_never_rewritten(self):
+		self.declare()
+		self.store.tables["Timesheet"][harness.TIMESHEET]["status"] = "Cancelled"
+		self.assertEqual(CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET), "Cancelled")
+		self.assertEqual(self.timesheet_status(), "Cancelled")
+
+	def test_a_cancelled_document_is_never_rewritten(self):
+		# ``docstatus 2`` is the structural mark of a cancelled document: it is
+		# enough on its own, even if the status column was left behind.
+		self.declare()
+		self.store.tables["Timesheet"][harness.TIMESHEET]["docstatus"] = 2
+		self.assertEqual(CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET), "Draft")
+		self.assertEqual(self.timesheet_status(), "Draft")
+		self.assertEqual(self.store.tables["Timesheet"][harness.TIMESHEET]["docstatus"], 2)
+
+	def test_a_non_hr_caller_cannot_move_the_timesheet(self):
+		self.declare()
+		for roles in ({"Sales User"}, {"Employee"}, {"Accounts User"}):
+			with self.subTest(roles=sorted(roles)):
+				self.store.session_roles = set(roles)
+				with self.assertRaises(harness.PermissionError):
+					CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET)
+				self.assertEqual(self.timesheet_status(), "Draft")
+				self.store.session_roles = {"HR Manager"}
+
+	def test_the_document_level_write_permission_is_checked(self):
+		frappe = sys.modules["frappe"]
+		self.declare()
+		calls = []
+		original = frappe.has_permission
+
+		def refusing(doctype, ptype="read", doc=None, throw=False, **kwargs):
+			calls.append((doctype, ptype))
+			if ptype == "write":
+				raise harness.PermissionError(f"no write permission on {doctype} {doc}")
+			return original(doctype, ptype, doc=doc, throw=throw, **kwargs)
+
+		frappe.has_permission = refusing
+		try:
+			with self.assertRaises(harness.PermissionError):
+				CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET)
+		finally:
+			frappe.has_permission = original
+		self.assertIn(("Timesheet", "write"), calls)
+		self.assertEqual(self.timesheet_status(), "Draft")
+
 
 class DeclaredGatingTest(DeclaredTransitionTestCase):
 	"""``Déclaré`` is in the vocabulary but no endpoint can force it."""
@@ -213,6 +274,140 @@ class DeclaredGatingTest(DeclaredTransitionTestCase):
 		self.assertEqual(reloaded.status, "Déclaré")
 		reloaded.validate()
 		self.assertEqual(reloaded.status, "Déclaré")
+
+
+class DeclarationConfirmationTest(DeclaredTransitionTestCase):
+	"""``Déclaré`` is reachable by a server-side proof only, never by a save.
+
+	``confirm_declaration`` is the one path: not whitelisted, gated on an HR
+	Manager or System Manager, requiring a ``Validé`` and complete declaration,
+	and lifting the guard of ``validate_status`` for its own save through a
+	non-persisted ``flags`` attribute. No payload can forge that proof.
+	"""
+
+	def validated(self, **overrides):
+		"""A complete declaration stored as ``Validé``, as HR's own save leaves it."""
+
+		doc = harness.complete_declaration(self.store, status="Validé", **overrides)
+		doc.insert()
+		return doc
+
+	def stored_status(self, name):
+		return self.store.tables[harness.DPAE_DOCTYPE][name]["status"]
+
+	def test_a_server_side_confirmation_produces_the_declared_status(self):
+		doc = self.validated()
+		confirmed = CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertEqual(confirmed, "Déclaré")
+		self.assertEqual(self.stored_status(doc.name), "Déclaré")
+
+	def test_the_confirmation_accepts_the_name_of_the_declaration(self):
+		doc = self.validated()
+		CONTROLLER.confirm_declaration(doc.name, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.stored_status(doc.name), "Déclaré")
+
+	def test_the_guard_is_not_persisted(self):
+		doc = self.validated()
+		CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		row = self.store.tables[harness.DPAE_DOCTYPE][doc.name]
+		self.assertNotIn("flags", row)
+		self.assertEqual(dict(doc.flags), {})
+
+	def test_the_proof_does_not_survive_its_own_save(self):
+		doc = self.validated()
+		CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		# Back to ``Validé`` and saved: asking for ``Déclaré`` again is refused,
+		# exactly as it is for any plain save.
+		doc.status = "Validé"
+		doc.insert()
+		doc.status = "Déclaré"
+		with self.assertRaises(harness.ValidationError):
+			doc.validate()
+
+	def test_a_forged_proof_is_refused(self):
+		doc = self.validated()
+		for forged in (True, "oui", 1, object(), {"dpae_declaration_confirmed": True}):
+			with self.subTest(proof=repr(forged)):
+				with self.assertRaises(harness.ValidationError):
+					CONTROLLER.confirm_declaration(doc, forged)
+		self.assertEqual(self.stored_status(doc.name), "Validé")
+		self.assertEqual(self.timesheet_status(), "Draft")
+
+	def test_a_proof_cannot_be_fabricated(self):
+		with self.assertRaises(ValueError):
+			CONTROLLER.DeclarationConfirmation("jeton")
+		forged = object.__new__(CONTROLLER.DeclarationConfirmation)
+		doc = self.validated()
+		with self.assertRaises(harness.ValidationError):
+			CONTROLLER.confirm_declaration(doc, forged)
+		self.assertEqual(self.stored_status(doc.name), "Validé")
+
+	def test_a_boolean_flag_on_the_document_is_not_a_proof(self):
+		doc = self.validated()
+		doc.flags.dpae_declaration_confirmed = True
+		doc.status = "Déclaré"
+		with self.assertRaises(harness.ValidationError) as raised:
+			doc.validate()
+		self.assertIn("Déclaré", str(raised.exception))
+
+	def test_the_confirmation_is_not_whitelisted(self):
+		self.assertFalse(getattr(CONTROLLER.confirm_declaration, "whitelisted", False))
+		self.assertFalse(getattr(CONTROLLER.DeclarationConfirmation, "whitelisted", False))
+
+	def test_only_an_hr_manager_or_a_system_manager_confirms(self):
+		for roles in ({"HR User"}, {"Sales User"}, {"Employee"}):
+			with self.subTest(roles=sorted(roles)):
+				harness.reset()
+				self.store.session_roles = set(roles)
+				doc = self.validated()
+				before = self.stored_status(doc.name)
+				with self.assertRaises(harness.PermissionError):
+					CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+				self.assertEqual(self.stored_status(doc.name), before)
+				self.assertEqual(before, "Validé")
+		harness.reset()
+		self.store.session_roles = {"System Manager"}
+		doc = self.validated()
+		self.assertEqual(
+			CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION), "Déclaré"
+		)
+
+	def test_a_draft_cannot_be_confirmed(self):
+		doc = harness.complete_declaration(self.store, status="Brouillon")
+		with self.assertRaises(harness.ValidationError) as raised:
+			CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertIn("Validé", str(raised.exception))
+		self.assertEqual(self.stored_status(doc.name), "Brouillon")
+
+	def test_a_test_flow_cannot_be_confirmed(self):
+		doc = self.validated()
+		doc.status = "Test"
+		doc.insert()
+		with self.assertRaises(harness.ValidationError):
+			CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.stored_status(doc.name), "Test")
+
+	def test_the_confirmation_revalidates_the_establishment(self):
+		doc = self.validated()
+		self.store.tables[harness.DPAE_DOCTYPE][doc.name]["etablissement"] = None
+		reloaded = self.store.get_doc(harness.DPAE_DOCTYPE, doc.name)
+		with self.assertRaises(harness.ValidationError) as raised:
+			CONTROLLER.confirm_declaration(reloaded, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertIn("etablissement", str(raised.exception))
+		self.assertEqual(self.stored_status(doc.name), "Validé")
+
+	def test_a_confirmed_declaration_is_displayed_and_declares_its_timesheet(self):
+		doc = self.validated()
+		CONTROLLER.confirm_declaration(doc, CONTROLLER.DECLARATION_CONFIRMATION)
+		self.assertEqual(
+			CONTROLLER.get_declarations([harness.DETAIL]),
+			{harness.DETAIL: {"dpae": doc.name, "status": "Déclaré"}},
+		)
+		# The confirmation does not touch the timesheet: the transition does, and
+		# only once every line is declared.
+		self.assertEqual(self.timesheet_status(), "Draft")
+		self.assertEqual(CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET), "Declared")
+		self.assertEqual(self.timesheet_status(), "Declared")
 
 
 if __name__ == "__main__":

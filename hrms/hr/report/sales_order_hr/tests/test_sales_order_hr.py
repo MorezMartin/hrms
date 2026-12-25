@@ -165,7 +165,7 @@ class DpaeStateTest(ReportTestCase):
 		self.assertEqual(row["dpae_status"], "Brouillon")
 
 	def test_every_status_of_the_vocabulary_is_displayed_as_is(self):
-		for status in ("Brouillon", "Validé", "Test"):
+		for status in ("Brouillon", "Validé", "Test", "Déclaré"):
 			with self.subTest(status=status):
 				harness.reset()
 				self.store.tables["DPAE"][harness.DPAE_NAME]["status"] = status
@@ -225,9 +225,9 @@ class ReportAssetTest(ReportTestCase):
 		self.assertIn('frappe.set_route("Form", "DPAE"', source)
 		self.assertIn("create_from_timesheet_detail", source)
 
-	def test_the_status_column_shows_the_three_vocabulary_values(self):
+	def test_the_status_column_shows_every_vocabulary_value(self):
 		source = self.asset()
-		for status in ("Brouillon", "Validé", "Test"):
+		for status in ("Brouillon", "Validé", "Test", "Déclaré"):
 			with self.subTest(status=status):
 				self.assertIn(status, source)
 

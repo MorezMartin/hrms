@@ -13,10 +13,13 @@ absent from list views, standard filters, exports and reports; ``no_copy`` stops
 it from being duplicated into another document. Only System Manager holds
 ``permlevel: 1`` permissions here, so only System Manager may set or read it: HR
 Manager edits the non-secret data, HR User reads what it needs to pick an
-establishment, and neither can export or read the secret. The server uses it
-through :func:`hrms.hr.doctype.dpae.dpae.load_config_from_etablissement`, which
-calls ``doc.get_password("motdepasse")`` and returns a configuration whose
-``repr`` carries the identifier but never the password.
+establishment, and neither may export, print or report on it. ``track_changes`` is
+disabled, so no ``Version`` payload is even produced — a version history that
+carried the masked row would still describe an account, and there is no reason to
+keep one. The server uses the secret through
+:func:`hrms.hr.doctype.dpae.dpae.load_config_from_etablissement`, which calls
+``doc.get_password("motdepasse")`` and returns a configuration whose ``repr``
+carries the identifier but never the password.
 
 Validation refuses a SIRET that is not 14 digits and a SIRET already carried by
 another establishment. Nothing is logged on save: a rejected save never echoes,

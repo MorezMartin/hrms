@@ -15,18 +15,24 @@ The parcours this DocType implements, and nothing beyond it:
    the unconfirmed vocabulary (``nature_code``) stay empty: HR fills them,
    nothing is deduced.
 2. ``validate`` checks the coherence of the links, the uniqueness of
-   ``timesheet_detail``, then calls :func:`hrms.hr.dpae.validate_dues` with the
-   declaration date carried by the document — never a hidden ``date.today()``.
-   No network call happens on save.
+   ``timesheet_detail``, the declaration itself, then the establishment: the
+   linked establishment is canonical for the SIRET and for
+   ``PREFILL_FIELDS``, so re-pointing the link to another establishment of the
+   same company cannot leave the previous SIRET or the previous employer block
+   behind. A validated declaration and every flow require exact equality; a
+   draft tolerates an empty field but not a contradicting value. No network call
+   happens on save.
 3. :func:`generate_test_xml` renders the ``FR_DUE_Upload`` flow in test mode
    (``Test.Indicator = 1``) for an authorised HR user, without persisting it and
    without writing the NIR, a password or a token into a log, a message or a
    report.
 
 The document is not submittable and its status stops at
-``Brouillon``/``Validé``/``Test``/``Déclaré``. ``Déclaré`` is reserved for the
-future deposit-confirmation workflow: no draft, no HR validation, no test flow and
-no whitelisted method produces it, and :func:`sync_timesheet_declared_status` only
+``Brouillon``/``Validé``/``Test``/``Déclaré``. ``Déclaré`` is reserved for an
+effective declaration: no draft, no HR validation, no test flow and no
+whitelisted method produces it. :func:`confirm_declaration` writes it from a
+server-side, non-whitelisted proof (:data:`DECLARATION_CONFIRMATION`) whose
+``flags`` guard is not persisted, and :func:`sync_timesheet_declared_status` only
 mirrors an existing declaration on the parent ``Timesheet``. No "deposited" or
 "real" state exists, and no URSSAF deposit is implemented here.
 
@@ -79,8 +85,16 @@ STATUSES = (STATUS_DRAFT, STATUS_VALIDATED, STATUS_TEST, STATUS_DECLARED)
 #: secret is used server-side and never travels back to the caller.
 CONFIG_ROLES = ("HR Manager", "System Manager")
 
+#: Roles allowed to confirm an effective declaration server-side. The desk never
+#: reaches that path: :func:`confirm_declaration` is not whitelisted.
+CONFIRMATION_ROLES = ("HR Manager", "System Manager")
+
 #: The one Timesheet status :func:`sync_timesheet_declared_status` may write.
 TIMESHEET_DECLARED_STATUS = "Declared"
+
+#: Timesheet statuses the transition must never overwrite: the work is cancelled,
+#: already billed or closed. A cancelled document is also caught by ``docstatus``.
+TIMESHEET_LOCKED_STATUSES = ("Cancelled", "Billed", "Completed")
 
 #: ``Employee.gender`` -> DSN sex code (``1`` male, ``2`` female). The labels are
 #: the ones of the standard ``Gender`` records. Any other value leaves
@@ -179,13 +193,64 @@ def _as_iso(value) -> str | None:
 	return getdate(value).isoformat()
 
 
+def _text(value) -> str:
+	"""Normalise a prefilled value for comparison: no value is an empty string."""
+
+	return "" if value is None else str(value).strip()
+
+
+def _same_value(left, right) -> bool:
+	"""Whether two prefilled values are the same, ignoring padding and ``None``."""
+
+	return _text(left) == _text(right)
+
+
+#: The token a :class:`DeclarationConfirmation` is built from. It never leaves
+#: this module, and it is not JSON-serialisable, so no request payload can carry it.
+_CONFIRMATION_TOKEN = object()
+
+
+class DeclarationConfirmation:
+	"""Proof that an effective declaration was confirmed server-side.
+
+	Only code running inside this module can build one: the constructor refuses
+	any token but the private module object, and a proof is checked by identity
+	of that token, so an RPC argument, a form value or a JSON body can never be
+	mistaken for a confirmation. The object is deliberately not a boolean: a
+	``True`` smuggled through a payload is not a proof, and a plain save
+	therefore still cannot produce ``Déclaré``.
+	"""
+
+	__slots__ = ("_proof",)
+
+	def __init__(self, token):
+		if token is not _CONFIRMATION_TOKEN:
+			raise ValueError("a declaration confirmation cannot be fabricated outside this module")
+		self._proof = token
+
+	def __repr__(self) -> str:
+		return "<DeclarationConfirmation>"
+
+
+#: The ready-made proof the future deposit workflow passes to
+#: :func:`confirm_declaration`. Importing it is a server-side act: the module is
+#: not reachable from a whitelisted endpoint, so the desk cannot ask for it.
+DECLARATION_CONFIRMATION = DeclarationConfirmation(_CONFIRMATION_TOKEN)
+
+
+def _is_declaration_confirmation(value) -> bool:
+	"""Whether ``value`` is the module's proof and not a look-alike."""
+
+	return type(value) is DeclarationConfirmation and getattr(value, "_proof", None) is _CONFIRMATION_TOKEN
+
+
 class DPAE(Document):
 	def validate(self):
 		self.validate_status()
 		self.validate_links()
 		self.validate_unique_timesheet_detail()
-		self.validate_etablissement()
 		self.validate_declaration()
+		self.validate_etablissement()
 
 	def validate_status(self):
 		if self.status not in STATUSES:
@@ -195,14 +260,35 @@ class DPAE(Document):
 					self.status or "", ", ".join(STATUSES)
 				),
 			)
-		if self.status == STATUS_DECLARED and self.stored_status() != STATUS_DECLARED:
+		if self.status == STATUS_DECLARED and not self.declaration_confirmed():
 			# ``Déclaré`` exists in the vocabulary but a save never produces it:
-			# the deposit-confirmation workflow will write it once a real
-			# declaration is confirmed, and nothing else may.
+			# :func:`confirm_declaration` writes it from a server-side proof, and
+			# nothing else may.
 			_throw(
 				"status",
 				_("le statut Déclaré est réservé au workflow de confirmation de dépôt"),
 			)
+
+	def declaration_confirmed(self) -> bool:
+		"""Whether this save is the one a server-side confirmation is performing.
+
+		Two ways only: the column already says ``Déclaré`` (a re-save of a
+		confirmed declaration), or :func:`confirm_declaration` set the
+		non-persisted ``flags.dpae_declaration_confirmed`` with the module's
+		proof for the duration of its own save. ``flags`` is not a column and the
+		proof is not a boolean, so a form value or a payload key can produce
+		neither.
+		"""
+
+		if self.stored_status() == STATUS_DECLARED:
+			return True
+		flags = getattr(self, "flags", None)
+		if flags is None:
+			return False
+		proof = flags.get("dpae_declaration_confirmed") if isinstance(flags, dict) else None
+		if proof is None:
+			proof = getattr(flags, "dpae_declaration_confirmed", None)
+		return _is_declaration_confirmation(proof)
 
 	def stored_status(self):
 		"""Status the document already carries in the database, if it exists."""
@@ -307,13 +393,22 @@ class DPAE(Document):
 		_throw_issues(issues)
 
 	def validate_etablissement(self, required: bool = False):
-		"""The linked establishment must exist, be active and match the company.
+		"""The linked establishment must exist, be active, match the company, and
+		be the source of the SIRET and of the prefilled employer data.
 
 		A draft may leave the link empty — HR picks the establishment while the
 		declaration is being filled in. A declaration HR moves to ``Validé`` and
 		every attempt to render a flow must carry one (``required=True``), and the
 		establishment must then be active and belong to the document's company:
 		neither the company nor the SIRET is ever guessed.
+
+		The establishment is also canonical: :data:`PREFILL_FIELDS` carry its
+		values and nothing else. A validated declaration and every flow require
+		each field to hold exactly the establishment's value; a draft tolerates an
+		empty field, because HR has not filled it yet, but never a contradicting
+		one. Re-pointing the link to another establishment of the same company
+		therefore cannot leave the previous SIRET or the previous employer block
+		behind.
 		"""
 
 		if not self.etablissement:
@@ -324,7 +419,12 @@ class DPAE(Document):
 				)
 			return
 
-		row = frappe.db.get_value("Etablissement", self.etablissement, ["company", "active"], as_dict=True)
+		row = frappe.db.get_value(
+			"Etablissement",
+			self.etablissement,
+			["company", "active", *PREFILL_FIELDS],
+			as_dict=True,
+		)
 		if not row:
 			_throw("etablissement", _("l'établissement {0} n'existe pas").format(self.etablissement))
 		if not row.get("active"):
@@ -335,6 +435,32 @@ class DPAE(Document):
 				_("l'établissement {0} appartient à la société {1}, pas à {2}").format(
 					self.etablissement, row.get("company"), self.company
 				),
+			)
+		self.validate_etablissement_data(
+			row, strict=bool(required) or self.status != STATUS_DRAFT
+		)
+
+	def validate_etablissement_data(self, row, *, strict: bool):
+		"""Refuse a value the linked establishment does not carry.
+
+		``strict`` is the declaration HR validated and every rendered flow: each
+		prefilled field must equal the establishment's value exactly. A draft
+		tolerates an empty field but not a contradicting value, so a draft that
+		changed the link cannot keep the previous SIRET or employer block.
+		"""
+
+		for fieldname in PREFILL_FIELDS:
+			expected = row.get(fieldname)
+			actual = self.get(fieldname)
+			if _same_value(actual, expected):
+				continue
+			if not strict and not _text(actual):
+				continue
+			_throw(
+				fieldname,
+				_(
+					"la valeur {0} ne correspond pas à l'établissement {1}, qui porte {2}"
+				).format(_text(actual) or _("(vide)"), self.etablissement, _text(expected) or _("(vide)")),
 			)
 
 	def declared_date(self) -> str:
@@ -634,6 +760,51 @@ def load_config_from_etablissement(etablissement: str) -> DpaeConfig:
 	)
 
 
+def confirm_declaration(doc, confirmation, *, declared_on: str | None = None):
+	"""Record an effective declaration and move the document to ``Déclaré``.
+
+	The only path that produces ``Déclaré``, and a server-side one: the caller
+	must hold the module's :data:`DECLARATION_CONFIRMATION` proof, be HR Manager
+	or System Manager, and the declaration must be ``Validé``, complete and
+	attached to a canonical establishment. The ``validate_status`` guard is
+	lifted for the duration of this save only, through the non-persisted
+	``flags`` attribute carrying that proof — a plain save still cannot produce
+	the status, and no whitelisted endpoint exists to ask for this function.
+	"""
+
+	if not _is_declaration_confirmation(confirmation):
+		_throw("status", _("une confirmation de déclaration côté serveur est requise"))
+
+	frappe.only_for(CONFIRMATION_ROLES)
+
+	if isinstance(doc, str):
+		doc = frappe.get_doc("DPAE", doc)
+	if doc is None or not getattr(doc, "name", None):
+		_throw("status", _("une déclaration enregistrée est requise"))
+	frappe.has_permission("DPAE", "write", doc=doc, throw=True)
+
+	if doc.status != STATUS_VALIDATED:
+		_throw(
+			"status",
+			_("seule une déclaration Validé peut être confirmée, statut {0}").format(doc.status or ""),
+		)
+	if declared_on:
+		doc.declared_on = declared_on
+
+	# The declaration must still be complete and its establishment canonical:
+	# confirming an incomplete or mis-linked statement would claim a deposit that
+	# would be refused by the service.
+	doc.validate()
+
+	doc.flags.dpae_declaration_confirmed = confirmation
+	try:
+		doc.status = STATUS_DECLARED
+		doc.save()
+		return doc.status
+	finally:
+		doc.flags.pop("dpae_declaration_confirmed", None)
+
+
 def sync_timesheet_declared_status(timesheet: str) -> str:
 	"""Move the parent ``Timesheet`` to ``Declared`` once every line is declared.
 
@@ -645,15 +816,30 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	The parent status changes only when **every** ``time_logs`` line carries a
 	``Déclaré`` DPAE. A line without a declaration, a draft, a ``Validé`` or a
 	``Test`` declaration leaves the parent untouched: partial coverage is not a
-	declaration. Returns the resulting Timesheet status.
+	declaration.
+
+	A closed timesheet is never rewritten either: a cancelled (``docstatus 2``),
+	billed or completed sheet keeps the status it has and the function returns it
+	unchanged — declaring work that is already invoiced would be a false
+	statement. The caller must hold an HR role and the write permission on this
+	very timesheet, otherwise the function raises before reading anything else.
+	Returns the resulting Timesheet status.
 	"""
 
+	frappe.only_for(HR_ROLES)
 	if not timesheet:
 		_throw("timesheet", _("une feuille de temps est requise"))
 	if not frappe.db.exists("Timesheet", timesheet):
 		_throw("timesheet", _("la feuille de temps {0} n'existe pas").format(timesheet))
 
-	current = frappe.db.get_value("Timesheet", timesheet, "status")
+	# The transition moves a parent document: the caller must be allowed to write
+	# this one, not merely to read a declaration.
+	frappe.has_permission("Timesheet", "write", doc=timesheet, throw=True)
+
+	sheet = frappe.db.get_value("Timesheet", timesheet, ["status", "docstatus"], as_dict=True) or {}
+	current = sheet.get("status")
+	if sheet.get("docstatus") == 2 or current in TIMESHEET_LOCKED_STATUSES:
+		return current
 	lines = (
 		frappe.db.get_all(
 			"Timesheet Detail",

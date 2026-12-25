@@ -10,8 +10,10 @@ Frappe double of :mod:`dpae_doctype_harness`:
 Covered, as the contract requires: the prefill of the single active establishment
 of the company (one, none, several), the refusal of a missing, inactive or
 foreign establishment on a validated declaration and on every rendered flow, the
-server-side URSSAF configuration built from ``doc.get_password("motdepasse")``,
-and the absence of the secret in a response, a ``repr`` or a log.
+canonical establishment — a re-pointed link never keeps the previous SIRET or the
+previous employer block, and no flow renders them — the server-side URSSAF
+configuration built from ``doc.get_password("motdepasse")``, and the absence of
+the secret in a response, a ``repr`` or a log.
 """
 
 from __future__ import annotations
@@ -274,3 +276,113 @@ class EstablishmentConfigTest(EstablishmentLinkTestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class EstablishmentCanonicalTest(EstablishmentLinkTestCase):
+	"""The linked establishment is the only source of the SIRET and of the prefill.
+
+	Re-pointing the link to another establishment of the same company must not
+	leave the previous SIRET or the previous employer block behind: a validated
+	declaration and every rendered flow require exact equality, a draft only
+	tolerates a field HR has not filled yet. None of these cases may ever render
+	the previous SIRET.
+	"""
+
+	OTHER_SIRET = "98765432109876"
+
+	def complete(self, status="Validé"):
+		doc = self.create()
+		for fieldname, value in harness.COMPLETE_DECLARATION.items():
+			setattr(doc, fieldname, value)
+		doc.status = status
+		self.store.insert(doc)
+		return doc
+
+	def second_establishment(self, **overrides):
+		"""A second active establishment of the same company, with another SIRET.
+
+		Its employer data is the one of :data:`harness.ETABLISSEMENT_DATA` unless a
+		test overrides a field, so a case can isolate the SIRET from the block.
+		"""
+
+		return harness.insert_etablissement(
+			self.store, siret=self.OTHER_SIRET, nom="AUTRE", **overrides
+		)
+
+	def assert_refused(self, doc, fieldname="siret"):
+		with self.assertRaises(harness.ValidationError) as raised:
+			doc.validate()
+		message = str(raised.exception)
+		self.assertIn(f"Champ « {fieldname} »", message)
+		if fieldname == "siret":
+			# The stale SIRET is named, next to the one the establishment carries.
+			self.assertIn(harness.ETABLISSEMENT_DATA["siret"], message)
+		return message
+
+	def test_a_draft_refuses_a_link_that_contradicts_its_siret(self):
+		doc = self.create()
+		self.assertEqual(doc.status, "Brouillon")
+		second = self.second_establishment()
+		doc.etablissement = second.name
+		self.assert_refused(doc)
+
+	def test_a_validated_declaration_refuses_the_previous_siret(self):
+		doc = self.complete()
+		second = self.second_establishment()
+		doc.etablissement = second.name
+		self.assert_refused(doc)
+
+	def test_a_contradicting_employer_field_is_refused_on_a_draft(self):
+		doc = self.create()
+		second = self.second_establishment(employer_town="LYON")
+		doc.etablissement = second.name
+		doc.siret = second.siret
+		doc.ape_code = second.ape_code
+		doc.urssaf_code = second.urssaf_code
+		doc.employer_street_designation = second.employer_street_designation
+		doc.employer_postal_code = second.employer_postal_code
+		doc.employer_phone_number = second.employer_phone_number
+		# ``employer_town`` still carries the previous establishment's town.
+		self.assert_refused(doc, fieldname="employer_town")
+
+	def test_a_draft_still_tolerates_a_field_hr_has_not_filled(self):
+		doc = self.create()
+		doc.employer_phone_number = None
+		doc.validate()
+		self.assertEqual(doc.etablissement, harness.ETABLISSEMENT)
+
+	def test_a_validated_declaration_refuses_a_missing_employer_field(self):
+		doc = self.complete()
+		doc.employer_phone_number = None
+		with self.assertRaises(harness.ValidationError) as raised:
+			doc.validate()
+		self.assertIn("employer_phone_number", str(raised.exception))
+
+	def test_the_flow_never_renders_the_previous_siret(self):
+		doc = self.complete()
+		second = self.second_establishment()
+		self.stored(doc.name, etablissement=second.name)
+
+		with self.assertRaises(harness.ValidationError) as raised:
+			CONTROLLER.generate_test_xml(doc.name)
+		message = str(raised.exception)
+		self.assertIn("Champ « siret »", message)
+		self.assertIn(harness.ETABLISSEMENT_DATA["siret"], message)
+		# The refusal names the establishment's SIRET but returns no payload at all,
+		# so the previous SIRET never reaches a flow.
+		self.assertNotIn("<FR_Employer", message)
+
+		# Once the declaration carries the new establishment, the flow names it and
+		# the previous SIRET is gone from the payload.
+		self.stored(doc.name, siret=second.siret)
+		xml = CONTROLLER.generate_test_xml(doc.name)
+		self.assertIn(second.siret, xml)
+		self.assertNotIn(harness.ETABLISSEMENT_DATA["siret"], xml)
+
+	def test_the_flow_refuses_a_contradicting_employer_block(self):
+		doc = self.complete()
+		second = self.second_establishment(employer_town="LYON")
+		self.stored(doc.name, etablissement=second.name, siret=second.siret)
+		with self.assertRaises(harness.ValidationError) as raised:
+			CONTROLLER.generate_test_xml(doc.name)
+		self.assertIn("employer_town", str(raised.exception))

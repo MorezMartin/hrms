@@ -22,7 +22,11 @@ What the double does and does not do:
 * it mirrors the Frappe ``Password`` storage: the row keeps the masked
   placeholder (``*****``) and the value goes to a ``__Auth``-like side table that
   only ``Document.get_password`` reads. A controller that prints, copies or
-  exports the row therefore cannot leak the secret.
+  exports the row therefore cannot leak the secret;
+* it mirrors two more Frappe behaviours the contract depends on: ``doc.flags`` is
+  an in-memory attribute that no column stores, and a ``Version`` payload is only
+  written for a metadata that enables ``track_changes`` — captured in
+  ``Store.versions`` so a test can prove the absence instead of trusting the flag.
 
 Every fixture value is fictive: a SIRET, an address, an identity and a NIR built
 for the person of the socle fixture (male, born 1970-01-01 in Paris, department
@@ -273,11 +277,18 @@ class Document:
 		for key, value in values.items():
 			setattr(self, key, value)
 		self.name = getattr(self, "name", None)
+		#: ``doc.flags`` is not a column: Frappe keeps it in memory for one save
+		#: and never stores it. The double strips it from the row as well, so a
+		#: controller that hides a server-side guard there cannot persist it.
+		self.flags = _dict()
 
 	def get(self, fieldname, default=None):
 		return getattr(self, fieldname, default)
 
 	def insert(self, *args, **kwargs):
+		return _ACTIVE_STORE.insert(self)
+
+	def save(self, *args, **kwargs):
 		return _ACTIVE_STORE.insert(self)
 
 	def db_insert(self, *args, **kwargs):
@@ -334,6 +345,9 @@ class Store:
 		self.tables = {}
 		self.auth = {}
 		self.log_lines = []
+		#: ``Version`` payloads the double would write for this DocType. Only a
+		#: metadata that enables ``track_changes`` produces one, exactly as Frappe does.
+		self.versions = []
 		self.session_roles = {"HR Manager"}
 		self.session = types.SimpleNamespace(user="tester@example.com")
 		self.doctype_classes = {}
@@ -473,6 +487,7 @@ class Store:
 		self.tables[DPAE_DOCTYPE] = {}
 		self.auth = dict(self._seed_auth)
 		self.log_lines.clear()
+		self.versions.clear()
 		self.session_roles = {"HR Manager"}
 		self._series = {}
 
@@ -584,10 +599,36 @@ class Store:
 
 		self._save_passwords(doc, meta)
 
-		row = {key: value for key, value in doc.__dict__.items() if not key.startswith("_")}
+		row = {
+			key: value
+			for key, value in doc.__dict__.items()
+			# ``flags`` is an in-memory attribute, never a column.
+			if key != "flags" and not key.startswith("_")
+		}
 		row.update({"doctype": doctype, "docstatus": 0, "creation": f"{_nowdate()} 00:00:00"})
 		self.tables.setdefault(doctype, {})[doc.name] = row
+		self.record_version(row, meta)
 		return doc
+
+	def record_version(self, row, meta) -> None:
+		"""Mirror the ``Version`` payload Frappe writes when ``track_changes`` is on.
+
+		The row is captured *after* :meth:`_save_passwords`, so the payload can
+		only ever carry the masked placeholder — and this DocType disables
+		``track_changes``, so no payload is written at all. The capture exists so
+		the suite can prove both statements instead of trusting the metadata.
+		"""
+
+		if not meta.get("track_changes"):
+			return
+		self.versions.append(
+			{
+				"doctype": "Version",
+				"ref_doctype": row.get("doctype"),
+				"docname": row.get("name"),
+				"data": json.dumps(row, default=str, sort_keys=True),
+			}
+		)
 
 
 _ACTIVE_STORE = None

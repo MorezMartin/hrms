@@ -90,3 +90,37 @@ class TestEtablissement(HRMSTestSuite):
 		other = self.make_etablissement(siret="98765432109876", nom="AUTRE")
 		self.assertEqual(other.company, self.etablissement.company)
 		self.assertNotEqual(other.name, self.etablissement.name)
+
+	def test_track_changes_is_disabled(self):
+		self.assertEqual(frappe.get_meta("Etablissement").track_changes, 0)
+
+	def test_a_save_writes_no_version_payload(self):
+		self.etablissement.nom = "FICTIF-RENOMME"
+		self.etablissement.save()
+
+		versions = frappe.get_all(
+			"Version",
+			filters={"ref_doctype": "Etablissement", "docname": self.etablissement.name},
+		)
+		self.assertEqual(versions, [])
+
+	def test_neither_the_document_nor_a_list_reveals_the_password(self):
+		doc = frappe.get_doc("Etablissement", self.etablissement.name)
+		self.assertNotEqual(doc.motdepasse, FICTIVE_PASSWORD)
+		self.assertNotIn(FICTIVE_PASSWORD, str(doc.as_dict()))
+
+		rows = frappe.get_all(
+			"Etablissement",
+			filters={"company": "_Test Company"},
+			fields=["name", "siret", "motdepasse"],
+		)
+		self.assertNotIn(FICTIVE_PASSWORD, str(rows))
+
+	def test_hr_roles_may_not_print_report_or_export(self):
+		meta = frappe.get_meta("Etablissement")
+		for perm in meta.permissions:
+			if perm.role in ("HR Manager", "HR User"):
+				with self.subTest(role=perm.role, level=perm.permlevel or 0):
+					self.assertFalse(perm.export)
+					self.assertFalse(perm.print)
+					self.assertFalse(perm.report)
