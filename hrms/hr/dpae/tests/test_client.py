@@ -177,6 +177,39 @@ class TestDeposit(ClientTestCase):
 		client.deposit(support.build_flow(mode="real"))
 		self.assertIn(b">120<", gzip.decompress(self.server.requests[1]["body"]))
 
+	def test_malformed_payload_is_refused_before_the_network(self):
+		client = self.authenticated_client(allow_real_deposit=True)
+		before = len(self.server.requests)
+		for payload in (b"<FR_DUE_Upload><oops>", b"", b"pas du tout du xml"):
+			with self.subTest(payload=payload[:20]), self.assertRaises(dpae.DpaePayloadError):
+				client.deposit(payload)
+		self.assertEqual(len(self.server.requests), before, "a refused payload must not be sent")
+
+	def test_ambiguous_payload_is_refused_before_the_network(self):
+		client = self.authenticated_client(allow_real_deposit=True)
+		before = len(self.server.requests)
+		marker = b"FR_DUE_Upload.Test.Indicator"
+		for payload in (
+			b"<F><" + marker + b">1</" + marker + b"><" + marker + b">120</" + marker + b"></F>",
+			b"<F><" + marker + b">0</" + marker + b"></F>",
+			b"<FR_DUE_Upload><FR_DuesGroup/></FR_DUE_Upload>",
+		):
+			with self.subTest(payload=payload[:60]), self.assertRaises(dpae.DpaePayloadError):
+				client.deposit(payload)
+		self.assertEqual(len(self.server.requests), before)
+
+	def test_a_namespaced_real_indicator_is_still_caught(self):
+		# The previous substring check let a prefixed element through.
+		client = self.authenticated_client()
+		before = len(self.server.requests)
+		payload = (
+			b'<d:FR_DUE_Upload xmlns:d="urn:x"><d:FR_DUE_Upload.Test.Indicator>'
+			b" 120 </d:FR_DUE_Upload.Test.Indicator></d:FR_DUE_Upload>"
+		)
+		with self.assertRaises(dpae.DpaeConfigError):
+			client.deposit(payload)
+		self.assertEqual(len(self.server.requests), before)
+
 	def test_http_error_keeps_status_and_body(self):
 		client = self.authenticated_client()
 		self.server.queue(500, b"<erreur>service indisponible</erreur>")
@@ -201,11 +234,11 @@ class TestReturnsByDeclarant(ClientTestCase):
 	def test_get_path_with_one_date(self):
 		client = self.authenticated_client()
 		self.server.queue(200, b'<retours><retour code="AR"/></retours>')
-		response = client.list_returns_by_declarant("2026-01-05")
+		response = client.list_returns_by_declarant("20260105123000")
 
 		request = self.server.requests[1]
 		self.assertEqual(request["method"], "GET")
-		self.assertEqual(request["path"], "/lister-retours-declarant/1.0/2026-01-05")
+		self.assertEqual(request["path"], "/lister-retours-declarant/1.0/20260105123000")
 		self.assertEqual(request["headers"]["authorization"], f"DPAELogin jeton={support.FAKE_TOKEN}")
 		self.assertEqual(request["body"], b"")
 		self.assertNotIn("content-type", request["headers"])
@@ -215,16 +248,16 @@ class TestReturnsByDeclarant(ClientTestCase):
 	def test_get_path_with_the_optional_end_date(self):
 		client = self.authenticated_client()
 		self.server.queue(200, b"<retours/>")
-		client.list_returns_by_declarant("2026-01-05", "2026-02-05")
+		client.list_returns_by_declarant("20260105123000", "20260205123000")
 		request = self.server.requests[1]
 		self.assertEqual(request["method"], "GET")
-		self.assertEqual(request["path"], "/lister-retours-declarant/1.0/2026-01-05/2026-02-05")
+		self.assertEqual(request["path"], "/lister-retours-declarant/1.0/20260105123000/20260205123000")
 		self.assertEqual(request["body"], b"")
 
 	def test_no_post_and_no_body_for_consultation(self):
 		client = self.authenticated_client()
 		self.server.queue(200, b"<retours/>")
-		client.list_returns_by_declarant("2026-01-05")
+		client.list_returns_by_declarant("20260105123000")
 		for request in self.server.requests[1:]:
 			self.assertNotEqual(request["method"], "POST")
 			self.assertEqual(request["body"], b"")
@@ -233,7 +266,7 @@ class TestReturnsByDeclarant(ClientTestCase):
 		client = self.authenticated_client()
 		self.server.queue(400, b"<erreur>date invalide</erreur>")
 		with self.assertRaises(dpae.DpaeHttpError) as raised:
-			client.list_returns_by_declarant("2026-01-05")
+			client.list_returns_by_declarant("20260105123000")
 		self.assertEqual(raised.exception.status, 400)
 		self.assertIn(b"date invalide", raised.exception.body)
 
@@ -279,10 +312,19 @@ class TestDownload(ClientTestCase):
 class TestServiceParameters(ClientTestCase):
 	"""Parameters are validated and encoded before any URL is built."""
 
-	def test_invalid_dates_are_refused_without_network(self):
+	def test_iso_dates_are_refused_without_network(self):
 		client = self.authenticated_client()
 		before = len(self.server.requests)
-		for value in ("2026-1-5", "05/01/2026", "2026-13-01", "", None, "2026-01-05/../x"):
+		for value in (
+			"2026-01-05",
+			"2026-1-5",
+			"05/01/2026",
+			"2026010512300",
+			"20261305123000",
+			"",
+			None,
+			"20260105123000/../x",
+		):
 			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
 				client.list_returns_by_declarant(value)
 		self.assertEqual(len(self.server.requests), before)
@@ -290,17 +332,34 @@ class TestServiceParameters(ClientTestCase):
 	def test_invalid_end_date_is_refused(self):
 		client = self.authenticated_client()
 		with self.assertRaises(dpae.DpaeRequestError):
-			client.list_returns_by_declarant("2026-01-05", "2026-02-31")
+			client.list_returns_by_declarant("20260105123000", "20260205126000")
 
-	def test_invalid_flow_and_return_ids_are_refused(self):
+	def test_over_long_identifiers_are_refused(self):
 		client = self.authenticated_client()
 		before = len(self.server.requests)
-		for value in ("", None, "A/B", "A B", "../etc", "A?x=1", "A#frag"):
+		with self.assertRaises(dpae.DpaeRequestError):
+			client.list_returns_by_flux("F" * 51)
+		with self.assertRaises(dpae.DpaeRequestError):
+			client.download_return("F", "R" * 11)
+		for value in ("", None):
 			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
 				client.list_returns_by_flux(value)
-			with self.subTest(value=value, target="download"), self.assertRaises(dpae.DpaeRequestError):
-				client.download_return(value, "RET-1")
 		self.assertEqual(len(self.server.requests), before)
+
+	def test_traversal_tokens_are_refused(self):
+		client = self.authenticated_client()
+		before = len(self.server.requests)
+		for value in (".", ".."):
+			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
+				client.list_returns_by_flux(value)
+		self.assertEqual(len(self.server.requests), before)
+
+	def test_spaces_and_slashes_travel_percent_encoded(self):
+		# The identifiers are opaque: a space or a slash is encoded, not refused.
+		client = self.authenticated_client()
+		self.server.queue(200, b"<retours/>")
+		client.list_returns_by_flux("FLUX 2026/01")
+		self.assertEqual(self.server.requests[1]["path"], "/lister-retours-flux/1.0/FLUX%202026%2F01")
 
 	def test_accepted_identifiers_stay_in_one_path_segment(self):
 		client = self.authenticated_client()
@@ -311,7 +370,7 @@ class TestServiceParameters(ClientTestCase):
 	def test_returns_require_a_token(self):
 		client = _client(self.server)
 		with self.assertRaises(dpae.DpaeAuthError):
-			client.list_returns_by_declarant("2026-01-05")
+			client.list_returns_by_declarant("20260105123000")
 		with self.assertRaises(dpae.DpaeAuthError):
 			client.list_returns_by_flux("FLUX-1")
 		with self.assertRaises(dpae.DpaeAuthError):
@@ -329,7 +388,7 @@ class TestSecretHygiene(ClientTestCase):
 
 		with support.capture_logs(LOGGER_NAME) as records:
 			client.deposit(support.build_flow())
-			client.list_returns_by_declarant("2026-01-05")
+			client.list_returns_by_declarant("20260105123000")
 			client.list_returns_by_flux("FLUX-1")
 			client.download_return("FLUX-1", "RET-1")
 

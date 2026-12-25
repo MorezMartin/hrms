@@ -6,12 +6,13 @@ Scope of this first delivery:
 
 * build an ``FR_DUE_Upload`` XML flow from explicit values, test mode by default;
 * validate the mandatory fields locally, including the ``NAT/5491`` controls
-  (NIR of 13 or 15 characters, birth department, contract types 1/2/3, hire-date
-  window, occupational health service except for a CTT) and name every rejected
-  field;
+  (NIR of 13 or 15 characters with the sex/month/year coherence, birth
+  department, contract types ``1=CDD``/``2=CDI``/``3=CTT``, hire date inside plus
+  or minus one year, occupational health service — referenced code or
+  ``MT01``/``MT999`` — except for a CTT) and name every rejected field;
 * authenticate, deposit (gzip), consult the returns by declarant or by flow and
   download a return — the three return services are GET resources with path
-  parameters and an empty body.
+  parameters, ``yyyyMMddHHmmss`` dates and an empty body.
 
 Out of scope on purpose: the DocType, any Frappe database access, the flat TXT
 record layout (990 characters), multi-hire in a single flow, and any claim of XSD
@@ -26,11 +27,12 @@ that remain to be confirmed with the subscriber account.
 from __future__ import annotations
 
 from .client import DpaeClient, DpaeResponse
-from .config import DpaeConfig, build_endpoint, encode_path_date, encode_path_id
+from .config import DpaeConfig, build_endpoint, encode_path_datetime, encode_path_id
 from .constants import (
 	AUTH_CONTENT_TYPE,
 	AUTH_HEADER_PREFIX,
 	CONCENTRATOR_PORT,
+	CONSULT_DATETIME_FORMAT,
 	CONSULTATION_RETENTION_MONTHS,
 	CONTRACT_TYPE_CTT,
 	CONTRACT_TYPE_LABELS,
@@ -44,7 +46,10 @@ from .constants import (
 	DEPOSIT_PATH,
 	DOWNLOAD_PATH,
 	DOWNLOAD_RETENTION_MONTHS,
-	HIRE_WINDOW_DAYS,
+	HEALTH_SERVICE_SPECIAL_CODES,
+	HIRE_WINDOW_YEARS,
+	ID_FLUX_MAX_LENGTH,
+	ID_RETOUR_MAX_LENGTH,
 	LIST_DECLARANT_PATH,
 	LIST_FLUX_PATH,
 	MAX_EMPLOYEES_PER_FLOW,
@@ -62,20 +67,22 @@ from .errors import (
 	DpaeConfigError,
 	DpaeError,
 	DpaeHttpError,
+	DpaePayloadError,
 	DpaeRequestError,
 	DpaeTransportError,
 	DpaeValidationError,
 	ValidationIssue,
 )
 from .models import Contract, DpaeDues, Employee, EmployeeGroup, Employer
-from .validation import resolve_reference_date, split_nir, validate_dues
-from .xml_builder import build_dpae_xml, indicator_for_mode, payload_is_real_mode
+from .validation import resolve_reference_date, shift_years, split_nir, validate_dues
+from .xml_builder import build_dpae_xml, indicator_for_mode, payload_is_real_mode, read_test_indicator
 
 __all__ = [
 	"AUTH_CONTENT_TYPE",
 	"AUTH_HEADER_PREFIX",
 	"CONCENTRATOR_PORT",
 	"CONSULTATION_RETENTION_MONTHS",
+	"CONSULT_DATETIME_FORMAT",
 	"CONTRACT_TYPES",
 	"CONTRACT_TYPE_CTT",
 	"CONTRACT_TYPE_LABELS",
@@ -88,7 +95,10 @@ __all__ = [
 	"DEPOSIT_PATH",
 	"DOWNLOAD_PATH",
 	"DOWNLOAD_RETENTION_MONTHS",
-	"HIRE_WINDOW_DAYS",
+	"HEALTH_SERVICE_SPECIAL_CODES",
+	"HIRE_WINDOW_YEARS",
+	"ID_FLUX_MAX_LENGTH",
+	"ID_RETOUR_MAX_LENGTH",
 	"LIST_DECLARANT_PATH",
 	"LIST_FLUX_PATH",
 	"MAX_EMPLOYEES_PER_FLOW",
@@ -108,6 +118,7 @@ __all__ = [
 	"DpaeDues",
 	"DpaeError",
 	"DpaeHttpError",
+	"DpaePayloadError",
 	"DpaeRequestError",
 	"DpaeResponse",
 	"DpaeTransportError",
@@ -118,11 +129,13 @@ __all__ = [
 	"ValidationIssue",
 	"build_dpae_xml",
 	"build_endpoint",
-	"encode_path_date",
+	"encode_path_datetime",
 	"encode_path_id",
 	"indicator_for_mode",
 	"payload_is_real_mode",
+	"read_test_indicator",
 	"resolve_reference_date",
+	"shift_years",
 	"split_nir",
 	"validate_dues",
 ]

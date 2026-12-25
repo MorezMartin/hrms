@@ -16,9 +16,10 @@ Sources:
   and the return services under ``/lister-retours-*`` and
   ``/telecharger-retour``;
 * ``NAT/5491`` as relayed by the amended contract — NIR of 13 or 15 characters
-  including the ``2A``/``2B`` cases, mandatory birth department, contract types
-  ``1``/``2``/``3``, hire-date window and mandatory occupational health service
-  except for a CTT.
+  including the ``2A``/``2B`` cases with the sex/month/year controls, mandatory
+  birth department, contract types ``1=CDD``, ``2=CDI``, ``3=CTT``, a hire date
+  inside plus or minus one year of the declaration, and a mandatory occupational
+  health service (referenced code or ``MT01``/``MT999``) except for a CTT.
 
 Values marked "à confirmer" are documented assumptions: the corresponding
 vocabulary is not published in the available documents and must be confirmed
@@ -50,6 +51,16 @@ LIST_DECLARANT_PATH = "/lister-retours-declarant/1.0"
 LIST_FLUX_PATH = "/lister-retours-flux/1.0"
 DOWNLOAD_PATH = "/telecharger-retour/1.0"
 
+#: Path dates of the consultation services use the Swagger format
+#: ``yyyyMMddHHmmss`` (14 digits, 24-hour clock) — not an ISO ``YYYY-MM-DD``
+#: date, which the services do not accept.
+CONSULT_DATETIME_FORMAT = "%Y%m%d%H%M%S"
+CONSULT_DATETIME_LENGTH = 14
+
+#: Swagger length bounds of the opaque identifiers carried as path segments.
+ID_FLUX_MAX_LENGTH = 50
+ID_RETOUR_MAX_LENGTH = 10
+
 #: Concentrators must state this port on deposit, consultation and download
 #: (never on authentication). Optional for a direct declarant.
 CONCENTRATOR_PORT = 8443
@@ -76,11 +87,12 @@ DEPOSIT_CONTENT_TYPE = "text/plain"
 #: Root element of the authentication body.
 #:
 #: HYPOTHESIS "à confirmer contractuellement": the guide NAT/5492 does not show
-#: the authentication payload and the Swagger could not be read from the forge
-#: workshop. ``Authentication`` is therefore a default that the caller may
-#: override through ``DpaeConfig.auth_root_element``; it is not presented as a
-#: confirmed element name.
-DEFAULT_AUTH_ROOT_ELEMENT = "Authentication"
+#: the authentication payload, and the Swagger could not be read from the forge
+#: workshop. ``identifiants`` is the work hypothesis carried by the amended
+#: contract; it is NOT presented as a confirmed element name and ``Authentication``
+#: is deliberately not used as a default. The caller may override it through
+#: ``DpaeConfig.auth_root_element``.
+DEFAULT_AUTH_ROOT_ELEMENT = "identifiants"
 AUTH_FIELDS = ("siret", "nom", "prenom", "motdepasse", "service")
 
 # --- Test / real mode --------------------------------------------------------
@@ -117,17 +129,23 @@ NAMESPACES = (
 #: A NIR is 13 characters, or 15 when the 2-character key is appended.
 NIR_LENGTHS = (13, 15)
 
-#: Contract types, ``NAT/5491`` as relayed by the amended contract.
-#: "à confirmer": the mapping below is the one used by the plan; the XML value
-#: vocabulary (``FR_Contract.Nature.Code``) is not published beyond the ``CDI``
-#: label of the official example, so ``Nature.Code`` stays a caller value.
+#: Contract types, ``NAT/5491`` as relayed by the amended contract:
+#: ``1=CDD``, ``2=CDI``, ``3=CTT``.
+#: "à confirmer": the XML value vocabulary (``FR_Contract.Nature.Code``) is not
+#: published beyond the ``CDI`` label of the official example, so ``Nature.Code``
+#: stays a caller value and is never derived from these type codes.
 CONTRACT_TYPES = ("1", "2", "3")
-CONTRACT_TYPE_LABELS = {"1": "CDI", "2": "CDD", "3": "CTT"}
+CONTRACT_TYPE_LABELS = {"1": "CDD", "2": "CDI", "3": "CTT"}
 CONTRACT_TYPE_CTT = "3"
 
-#: Hire-date window: a DPAE is filed at most this many days before the hire
-#: (``NAT/5491`` as relayed by the amended contract, "à confirmer").
-HIRE_WINDOW_DAYS = 8
+#: Hire-date window, ``NAT/5491``: the hire date must not be more than one year
+#: before nor more than one year after the declaration date. A date in the past
+#: inside that window is accepted — the DSN-specific 8-day rule does not apply.
+HIRE_WINDOW_YEARS = 1
+
+#: Occupational health service: a referenced code, or one of the two generic
+#: markers ``MT01``/``MT999`` (``NAT/5491``). Mandatory except for a CTT.
+HEALTH_SERVICE_SPECIAL_CODES = ("MT01", "MT999")
 
 #: The Swagger describes a *unit* deposit: one employee per flow. Multi-hire
 #: stays disabled until it is contractually validated.

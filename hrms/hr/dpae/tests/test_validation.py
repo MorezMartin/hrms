@@ -192,7 +192,12 @@ class TestInvalidFormats(unittest.TestCase):
 		("start_time", "25:00:00", f"{GROUP}.contract.start_time", "out of range"),
 		("start_time", "12:75", f"{GROUP}.contract.start_time", "out of range"),
 		("nature_code", "CD I", f"{GROUP}.contract.nature_code", "spaces"),
-		("health_service_code", "3A7", f"{GROUP}.contract.health_service_code", "numeric"),
+		(
+			"health_service_code",
+			"3A7",
+			f"{GROUP}.contract.health_service_code",
+			"referenced code",
+		),
 		("end_date", "2015-09-31", f"{GROUP}.contract.end_date", "calendar"),
 	]
 
@@ -219,47 +224,73 @@ class TestInvalidFormats(unittest.TestCase):
 
 
 class TestNirRules(unittest.TestCase):
-	"""NAT/5491: 13 characters, or 15 with the key, including 2A/2B."""
+	"""NAT/5491: 13 characters, or 15 with the key, 2A/2B and coherence."""
 
-	def _employee(self, nir, nir_key=None):
+	def _employee(self, nir, nir_key=None, **values):
 		dues = _dues()
-		dues.employee_groups[0].employee.nir = nir
-		dues.employee_groups[0].employee.nir_key = nir_key
+		employee = dues.employee_groups[0].employee
+		employee.nir = nir
+		employee.nir_key = nir_key
+		for name, value in values.items():
+			setattr(employee, name, value)
 		return dues
 
 	def test_thirteen_character_nir_with_separate_key(self):
-		self.assertEqual(support.issues_of(self._employee("1000000000000", "99")), [])
+		self.assertEqual(support.issues_of(self._employee("1700175000000", "99")), [])
 
 	def test_fifteen_character_nir_carries_its_key(self):
-		self.assertEqual(support.issues_of(self._employee("100000000000099")), [])
+		self.assertEqual(support.issues_of(self._employee("170017500000099")), [])
 
 	def test_fifteen_character_nir_tolerates_a_redundant_matching_key(self):
-		self.assertEqual(support.issues_of(self._employee("100000000000099", "99")), [])
+		self.assertEqual(support.issues_of(self._employee("170017500000099", "99")), [])
 
 	def test_corse_departments_are_accepted(self):
-		for nir in ("170012A001001", "270012B001001"):
+		cases = (("170012A001001", "1"), ("270012B001001", "2"))
+		for nir, sex_code in cases:
 			with self.subTest(nir=nir):
-				self.assertEqual(support.issues_of(self._employee(nir, "99")), [])
+				self.assertEqual(support.issues_of(self._employee(nir, "99", sex_code=sex_code)), [])
 
 	def test_thirteen_character_nir_requires_a_key(self):
-		fields = _fields(support.issues_of(self._employee("1000000000000", None)))
+		fields = _fields(support.issues_of(self._employee("1700175000000", None)))
 		self.assertIn(f"{GROUP}.employee.nir_key", fields)
 
 	def test_wrong_key_for_a_fifteen_character_nir_is_refused(self):
-		fields = _fields(support.issues_of(self._employee("100000000000099", "01")))
+		fields = _fields(support.issues_of(self._employee("170017500000099", "01")))
 		self.assertIn(f"{GROUP}.employee.nir_key", fields)
 
 	def test_non_numeric_key_inside_a_fifteen_character_nir_is_refused(self):
-		issues = support.issues_of(self._employee("1000000000000AB", None))
+		issues = support.issues_of(self._employee("1700175000000AB", None))
 		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
 
 	def test_sex_digit_must_be_one_or_two(self):
-		issues = support.issues_of(self._employee("900000000000099", None))
+		issues = support.issues_of(self._employee("900017500000099", None))
 		self.assertTrue(any("NIR structure" in issue.message for issue in issues))
+
+	def test_sex_digit_must_match_the_declared_sex(self):
+		# The fixture is male (sex code 1) with a NIR whose first digit is 1.
+		issues = support.issues_of(self._employee("1700175000000", "99", sex_code="2"))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
+		self.assertIn("sex digit", message)
+		self.assertEqual(support.issues_of(self._employee("2700175000000", "99", sex_code="2")), [])
+
+	def test_month_and_year_must_match_the_birth_date(self):
+		# NIR 70/01 belongs to the 1970-01-01 birth date of the fixture.
+		for birth_date in ("1970-02-01", "1971-01-01"):
+			with self.subTest(birth_date=birth_date):
+				issues = support.issues_of(self._employee("1700175000000", "99", birth_date=birth_date))
+				message = next(i.message for i in issues if i.field == f"{GROUP}.employee.nir")
+				self.assertIn("does not match the declared birth date", message)
+
+	def test_the_birth_month_must_be_a_real_month(self):
+		for month in ("00", "13"):
+			with self.subTest(month=month):
+				nir = f"1700{month}75000000"
+				issues = support.issues_of(self._employee(nir, "99"))
+				self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
 
 
 class TestContractTypeRules(unittest.TestCase):
-	"""NAT/5491: contract types are 1 (CDI), 2 (CDD) and 3 (CTT)."""
+	"""NAT/5491: contract types are 1 (CDD), 2 (CDI) and 3 (CTT)."""
 
 	def _contract(self, **values):
 		dues = _dues()
@@ -282,9 +313,14 @@ class TestContractTypeRules(unittest.TestCase):
 	def test_the_message_names_the_three_types(self):
 		issues = support.issues_of(self._contract(contract_type="4"))
 		message = next(i.message for i in issues if i.field == f"{GROUP}.contract.contract_type")
-		self.assertIn("1 CDI", message)
-		self.assertIn("2 CDD", message)
+		self.assertIn("1 CDD", message)
+		self.assertIn("2 CDI", message)
 		self.assertIn("3 CTT", message)
+
+	def test_the_labels_are_the_nat5491_ones(self):
+		# 1 is CDD and 2 is CDI: the reversed mapping was the delivered defect.
+		self.assertEqual(dpae.CONTRACT_TYPE_LABELS, {"1": "CDD", "2": "CDI", "3": "CTT"})
+		self.assertEqual(dpae.CONTRACT_TYPE_CTT, "3")
 
 
 class TestHealthServiceRules(unittest.TestCase):
@@ -311,51 +347,92 @@ class TestHealthServiceRules(unittest.TestCase):
 		issues = support.issues_of(self._contract(contract_type="3", health_service_code="3A7"))
 		self.assertIn(f"{GROUP}.contract.health_service_code", _fields(issues))
 
+	def test_the_generic_mt_codes_are_accepted(self):
+		# NAT/5491: a referenced code, or one of the generic markers.
+		for code in ("MT01", "MT999"):
+			with self.subTest(code=code):
+				self.assertEqual(support.issues_of(self._contract(health_service_code=code)), [])
+
+	def test_a_referenced_numeric_code_is_accepted(self):
+		self.assertEqual(support.issues_of(self._contract(health_service_code="387")), [])
+
+	def test_an_unknown_mt_marker_is_refused(self):
+		for code in ("MT1", "MT00", "MT1000", "mt01", "MT 01"):
+			with self.subTest(code=code):
+				issues = support.issues_of(self._contract(health_service_code=code))
+				matching = [i for i in issues if i.field == f"{GROUP}.contract.health_service_code"]
+				self.assertTrue(matching, f"health service accepted {code!r}")
+				self.assertIn("MT01", matching[0].message)
+
 
 class TestHireWindow(unittest.TestCase):
-	"""NAT/5491: the hire date sits in the documented registration window."""
+	"""NAT/5491: the hire date sits within plus or minus one year of the filing.
+
+	A hire date in the past is legitimate: the DSN-specific 8-day rule does not
+	apply to the DPAE, so no "no past date" rule exists here.
+	"""
 
 	def _dues_for(self, start_date):
 		dues = _dues()
 		dues.employee_groups[0].contract.start_date = start_date
 		return dues
 
+	def test_the_window_is_one_year_not_eight_days(self):
+		self.assertEqual(dpae.HIRE_WINDOW_YEARS, 1)
+		self.assertFalse(hasattr(dpae, "HIRE_WINDOW_DAYS"))
+
 	def test_the_official_example_is_inside_the_window(self):
-		# Hire on 2015-07-17, filed on 2015-07-10: 7 days, inside the window.
+		# Hire on 2015-07-17, filed on 2015-07-10.
 		self.assertEqual(support.issues_of(_dues()), [])
 
-	def test_a_hire_before_the_declaration_is_refused(self):
-		issues = support.issues_of(self._dues_for("2015-07-09"))
+	def test_a_past_hire_date_inside_the_window_is_accepted(self):
+		# Filed on 2015-07-10 for a hire on 2015-01-01: six months back, accepted.
+		self.assertEqual(support.issues_of(self._dues_for("2015-01-01")), [])
+
+	def test_both_bounds_are_inclusive(self):
+		reference = support.OFFICIAL_REFERENCE
+		for start in (
+			dpae.shift_years(reference, -1),
+			reference,
+			dpae.shift_years(reference, 1),
+		):
+			with self.subTest(start=start.isoformat()):
+				self.assertEqual(support.issues_of(self._dues_for(start.isoformat())), [])
+
+	def test_beyond_the_past_bound_is_refused(self):
+		reference = support.OFFICIAL_REFERENCE
+		too_early = (dpae.shift_years(reference, -1) - datetime.timedelta(days=1)).isoformat()
+		issues = support.issues_of(self._dues_for(too_early))
 		message = next(i.message for i in issues if i.field == f"{GROUP}.contract.start_date")
 		self.assertIn("before the declaration date", message)
 
-	def test_the_window_upper_bound_is_accepted(self):
+	def test_beyond_the_future_bound_is_refused(self):
 		reference = support.OFFICIAL_REFERENCE
-		last_day = (reference + datetime.timedelta(days=dpae.HIRE_WINDOW_DAYS)).isoformat()
-		self.assertEqual(support.issues_of(self._dues_for(last_day)), [])
-
-	def test_beyond_the_window_is_refused(self):
-		reference = support.OFFICIAL_REFERENCE
-		too_late = (reference + datetime.timedelta(days=dpae.HIRE_WINDOW_DAYS + 1)).isoformat()
+		too_late = (dpae.shift_years(reference, 1) + datetime.timedelta(days=1)).isoformat()
 		issues = support.issues_of(self._dues_for(too_late))
 		message = next(i.message for i in issues if i.field == f"{GROUP}.contract.start_date")
-		self.assertIn(f"{dpae.HIRE_WINDOW_DAYS}-day", message)
+		self.assertIn("after the declaration date", message)
+
+	def test_the_reference_date_is_injectable(self):
+		self.assertEqual(dpae.validate_dues(_dues(), declared_on="2015-07-10"), [])
+		self.assertEqual(dpae.validate_dues(_dues(), declared_on=datetime.date(2015, 7, 10)), [])
 
 	def test_the_default_reference_date_is_today(self):
-		# The 2015 example is outside the window of any later declaration date: the
-		# default call must reject it without any injected reference date.
+		# The 2015 example is more than one year away from any later filing date.
 		issues = dpae.validate_dues(_dues())
 		self.assertIn(f"{GROUP}.contract.start_date", _fields(issues))
 
-	def test_the_window_can_be_replayed_from_an_iso_string(self):
-		self.assertEqual(dpae.validate_dues(_dues(), declared_on="2015-07-10"), [])
-
 	def test_turning_the_window_off_is_explicit_only(self):
-		self.assertEqual(support.issues_of(self._dues_for("2015-01-01"), enforce_hire_window=False), [])
+		self.assertEqual(support.issues_of(self._dues_for("1999-01-01"), enforce_hire_window=False), [])
 
 	def test_an_invalid_reference_date_is_a_caller_error(self):
 		with self.assertRaises(dpae.DpaeConfigError):
 			dpae.validate_dues(_dues(), declared_on="10/07/2015")
+
+	def test_a_leap_day_reference_clamps_instead_of_raising(self):
+		leap = datetime.date(2024, 2, 29)
+		self.assertEqual(dpae.shift_years(leap, -1), datetime.date(2023, 2, 28))
+		self.assertEqual(dpae.shift_years(leap, 1), datetime.date(2025, 2, 28))
 
 
 class TestSingleEmployeePerFlow(unittest.TestCase):

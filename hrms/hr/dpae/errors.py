@@ -48,6 +48,15 @@ class DpaeConfigError(DpaeError):
 	"""
 
 
+class DpaePayloadError(DpaeConfigError):
+	"""Raised when a flow payload cannot be proven to be a safe test flow.
+
+	Covers the three refusals that must happen before the network: a real
+	indicator without the explicit opt-in, a malformed document, and an ambiguous
+	document (no indicator, several of them, or an unknown value).
+	"""
+
+
 class DpaeRequestError(DpaeError):
 	"""Raised when a service parameter (date, flow id, return id) is unusable.
 

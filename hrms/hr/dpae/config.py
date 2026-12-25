@@ -8,8 +8,9 @@ stays optional: a direct declarant must not be forced to use it, and it never
 applies to authentication.
 
 The return services are GET resources with **path** parameters, so this module
-validates and percent-encodes every parameter before assembling a URL: an
-unusable date, flow id or return id raises
+validates and percent-encodes every parameter before assembling a URL: a
+``yyyyMMddHHmmss`` date-time, a flow id (1-50 characters) or a return id
+(1-10 characters) that does not fit raises
 :class:`~hrms.hr.dpae.errors.DpaeRequestError` and never reaches the network.
 
 The password is kept out of ``repr`` so a configuration object can be logged or
@@ -25,6 +26,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from .constants import (
 	CONCENTRATOR_PORT,
+	CONSULT_DATETIME_FORMAT,
 	DEFAULT_AUTH_ROOT_ELEMENT,
 	DEFAULT_AUTH_URL,
 	DEFAULT_CONSULT_URL,
@@ -32,6 +34,8 @@ from .constants import (
 	DEFAULT_DOWNLOAD_URL,
 	DEPOSIT_PATH,
 	DOWNLOAD_PATH,
+	ID_FLUX_MAX_LENGTH,
+	ID_RETOUR_MAX_LENGTH,
 	LIST_DECLARANT_PATH,
 	LIST_FLUX_PATH,
 	SERVICE_CODES,
@@ -41,35 +45,47 @@ from .errors import DpaeConfigError, DpaeRequestError
 
 SIRET_RE = re.compile(r"^\d{14}$")
 XML_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATETIME_RE = re.compile(r"^\d{14}$")
 
-#: A flow id or a return id is a single opaque path segment. ``/``, whitespace
-#: and anything else outside this set is refused rather than escaped, because a
-#: service identifier is never expected to contain them.
-RETURN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+#: ``.`` and ``..`` are refused because percent-encoding leaves them untouched and
+#: they would escape the resource path. Nothing else is filtered: the identifier
+#: is bounded by its Swagger length and percent-encoded, not squeezed through a
+#: restrictive charset, so a space becomes ``%20`` and a slash ``%2F`` and the
+#: value stays one path segment.
+TRAVERSAL_TOKENS = frozenset({".", ".."})
 
 
-def encode_path_date(value, label: str) -> str:
-	"""Validate an ``YYYY-MM-DD`` date and return it percent-encoded."""
+def encode_path_datetime(value, label: str) -> str:
+	"""Validate a Swagger ``yyyyMMddHHmmss`` path date and percent-encode it.
+
+	The consultation services take ``yyyyMMddHHmmss`` (14 digits, 24-hour clock),
+	not an ISO ``YYYY-MM-DD`` date.
+	"""
 
 	text = value.strip() if isinstance(value, str) else None
-	if not text or not DATE_RE.match(text):
-		raise DpaeRequestError(f"{label} must be an ISO date (YYYY-MM-DD), got {value!r}")
+	if not text or not DATETIME_RE.match(text):
+		raise DpaeRequestError(
+			f"{label} must be a Swagger date-time (yyyyMMddHHmmss, 14 digits), got {value!r}"
+		)
 	try:
-		datetime.date.fromisoformat(text)
+		datetime.datetime.strptime(text, CONSULT_DATETIME_FORMAT)
 	except ValueError:
-		raise DpaeRequestError(f"{label} is not an existing calendar day: {text!r}") from None
+		raise DpaeRequestError(f"{label} is not an existing date-time: {text!r}") from None
 	return quote(text, safe="")
 
 
-def encode_path_id(value, label: str) -> str:
-	"""Validate a flow/return identifier and return it percent-encoded."""
+def encode_path_id(value, label: str, max_length: int) -> str:
+	"""Validate an opaque flow/return identifier and percent-encode it."""
 
-	text = value.strip() if isinstance(value, str) else None
-	if not text or not RETURN_ID_RE.match(text):
+	text = value if isinstance(value, str) else None
+	if text is None or not text.strip():
+		raise DpaeRequestError(f"{label} must be a non-empty identifier, got {value!r}")
+	if len(text) > max_length:
 		raise DpaeRequestError(
-			f"{label} must be a single alphanumeric segment (letters, digits, '.', '_', '-'), got {value!r}"
+			f"{label} is {len(text)} characters long, beyond the Swagger bound of {max_length}"
 		)
+	if text in TRAVERSAL_TOKENS:
+		raise DpaeRequestError(f"{label} must not be a path traversal token: {text!r}")
 	return quote(text, safe="")
 
 
@@ -178,22 +194,27 @@ class DpaeConfig:
 		return build_endpoint(self.deposit_url, self.deposit_path, self.concentrator_port)
 
 	def list_returns_declarant_endpoint(self, date_debut, date_fin=None) -> str:
-		"""``GET {consult}/lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``."""
+		"""``GET {consult}/lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``.
+
+		Both bounds use the Swagger ``yyyyMMddHHmmss`` format.
+		"""
 
 		url = build_endpoint(self.consult_url, self.list_declarant_path, self.concentrator_port)
-		url = f"{url}/{encode_path_date(date_debut, 'date_debut')}"
+		url = f"{url}/{encode_path_datetime(date_debut, 'date_debut')}"
 		if date_fin is not None:
-			url = f"{url}/{encode_path_date(date_fin, 'date_fin')}"
+			url = f"{url}/{encode_path_datetime(date_fin, 'date_fin')}"
 		return url
 
 	def list_returns_flux_endpoint(self, id_flux) -> str:
 		"""``GET {consult}/lister-retours-flux/1.0/{idFlux}``."""
 
 		url = build_endpoint(self.consult_url, self.list_flux_path, self.concentrator_port)
-		return f"{url}/{encode_path_id(id_flux, 'id_flux')}"
+		return f"{url}/{encode_path_id(id_flux, 'id_flux', ID_FLUX_MAX_LENGTH)}"
 
 	def download_return_endpoint(self, id_flux, id_retour) -> str:
 		"""``GET {download}/telecharger-retour/1.0/{idFlux}/{idRetour}``."""
 
 		url = build_endpoint(self.download_url, self.download_path, self.concentrator_port)
-		return f"{url}/{encode_path_id(id_flux, 'id_flux')}/{encode_path_id(id_retour, 'id_retour')}"
+		flux = encode_path_id(id_flux, "id_flux", ID_FLUX_MAX_LENGTH)
+		retour = encode_path_id(id_retour, "id_retour", ID_RETOUR_MAX_LENGTH)
+		return f"{url}/{flux}/{retour}"

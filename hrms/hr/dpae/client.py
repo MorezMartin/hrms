@@ -44,7 +44,13 @@ from .constants import (
 	XML_DECLARATION,
 	XML_ENCODING,
 )
-from .errors import DpaeAuthError, DpaeConfigError, DpaeHttpError, DpaeTransportError
+from .errors import (
+	DpaeAuthError,
+	DpaeConfigError,
+	DpaeHttpError,
+	DpaePayloadError,
+	DpaeTransportError,
+)
 from .xml_builder import payload_is_real_mode
 
 TOKEN_ELEMENT_NAMES = ("jeton", "token")
@@ -197,8 +203,11 @@ class DpaeClient:
 	def deposit(self, payload: bytes | str) -> DpaeResponse:
 		"""Post a gzip flow to ``/deposer-dsn/1.0/``.
 
-		A payload carrying the real indicator is refused unless the configuration
-		explicitly sets ``allow_real_deposit=True``.
+		The payload is parsed before anything is sent. A flow whose indicator is the
+		real one (``120``) is refused unless the configuration explicitly sets
+		``allow_real_deposit=True``; a malformed document, an absent indicator or
+		several indicators are refused unconditionally, because the mode of such a
+		document cannot be proven.
 		"""
 
 		raw = payload.encode(XML_ENCODING) if isinstance(payload, str) else payload
@@ -206,8 +215,9 @@ class DpaeClient:
 			raise DpaeConfigError("payload must be bytes or str")
 		raw = bytes(raw)
 
-		if payload_is_real_mode(raw) and not self.config.allow_real_deposit:
-			raise DpaeConfigError(
+		real = payload_is_real_mode(raw)
+		if real and not self.config.allow_real_deposit:
+			raise DpaePayloadError(
 				f"refusing to deposit a real-mode flow (indicator {REAL_INDICATOR}): "
 				"set allow_real_deposit=True on DpaeConfig once a human has approved the deposit"
 			)
@@ -226,8 +236,8 @@ class DpaeClient:
 	def list_returns_by_declarant(self, date_debut, date_fin=None) -> DpaeResponse:
 		"""``GET /lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``.
 
-		``date_debut`` and ``date_fin`` are ISO dates (``YYYY-MM-DD``); the window
-		covers 13 months of tracking history.
+		``date_debut`` and ``date_fin`` use the Swagger ``yyyyMMddHHmmss`` format
+		(14 digits, 24-hour clock); the window covers 13 months of tracking history.
 		"""
 
 		url = self.config.list_returns_declarant_endpoint(date_debut, date_fin)

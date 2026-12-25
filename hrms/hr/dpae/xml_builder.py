@@ -19,11 +19,17 @@ two documented elements receive the parts of the value the caller actually gave.
 drives the CTT exemption); it is deliberately not rendered, because the published
 example only shows a ``FR_Contract.Nature.Code`` label (``CDI``) and no type
 vocabulary — inventing one would be a fabricated vocabulary, not a reproduction.
+
+The mode of an existing document is read back by parsing it
+(:func:`read_test_indicator`), never by a substring search, so a namespaced,
+reformatted or ambiguous real flow is still recognised — and a document whose
+mode cannot be proven is refused rather than assumed to be a test flow.
 """
 
 from __future__ import annotations
 
 import datetime
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from xml.sax.saxutils import escape, quoteattr
 
@@ -34,11 +40,12 @@ from .constants import (
 	NAMESPACES,
 	REAL_INDICATOR,
 	ROOT_ELEMENT,
+	TEST_INDICATOR,
 	TEST_INDICATOR_TAG,
 	XML_DECLARATION,
 	XML_ENCODING,
 )
-from .errors import DpaeConfigError, DpaeValidationError, ValidationIssue
+from .errors import DpaeConfigError, DpaePayloadError, DpaeValidationError, ValidationIssue
 from .models import DpaeDues
 from .validation import split_nir, validate_dues
 
@@ -87,12 +94,63 @@ def indicator_for_mode(mode: str) -> str:
 	return MODE_INDICATORS[mode]
 
 
-def payload_is_real_mode(payload: bytes | str) -> bool:
-	"""True when ``payload`` carries the real indicator (``120``)."""
+def read_test_indicator(payload: bytes | str) -> str:
+	"""Return the test indicator carried by ``payload``, or refuse the document.
 
-	text = payload.decode(XML_ENCODING, "replace") if isinstance(payload, bytes) else payload
-	compact = "".join(text.split())
-	return f"<{TEST_INDICATOR_TAG}>{REAL_INDICATOR}</{TEST_INDICATOR_TAG}>" in compact
+	The document is parsed rather than pattern-matched, so a namespace prefix, an
+	attribute or stray whitespace cannot hide the real indicator. The read fails
+	closed: a malformed document, an absent indicator, several indicators or an
+	unknown value are all refused instead of being read as "test".
+	"""
+
+	if isinstance(payload, str):
+		try:
+			data = payload.encode(XML_ENCODING)
+		except UnicodeEncodeError as exc:
+			raise DpaePayloadError(
+				f"flow payload cannot be encoded in {XML_ENCODING}: {exc.reason}"
+			) from None
+	else:
+		data = payload
+	if not isinstance(data, (bytes, bytearray)) or not bytes(data).strip():
+		raise DpaePayloadError("flow payload must be a non-empty XML document")
+
+	try:
+		root = ET.fromstring(bytes(data))
+	except ET.ParseError as exc:
+		raise DpaePayloadError(f"flow payload is not parsable XML: {exc}") from None
+
+	found = [
+		"".join((element.text or "").split())
+		for element in root.iter()
+		if element.tag.rsplit("}", 1)[-1] == TEST_INDICATOR_TAG
+	]
+
+	if not found:
+		raise DpaePayloadError(
+			f"flow payload carries no {TEST_INDICATOR_TAG}: its mode cannot be proven, refusing"
+		)
+	if len(found) > 1:
+		raise DpaePayloadError(
+			f"flow payload carries {len(found)} {TEST_INDICATOR_TAG} elements: ambiguous, refusing"
+		)
+	indicator = found[0]
+	if indicator not in (TEST_INDICATOR, REAL_INDICATOR):
+		raise DpaePayloadError(
+			f"unknown {TEST_INDICATOR_TAG} {indicator!r}: expected {TEST_INDICATOR!r} or {REAL_INDICATOR!r}"
+		)
+	return indicator
+
+
+def payload_is_real_mode(payload: bytes | str) -> bool:
+	"""True when the parsed flow carries the real indicator (``120``).
+
+	Raises :class:`~hrms.hr.dpae.errors.DpaePayloadError` on a malformed, absent
+	or ambiguous indicator rather than answering ``False``: an unreadable document
+	must never be mistaken for a test flow.
+	"""
+
+	return read_test_indicator(payload) == REAL_INDICATOR
 
 
 def _root_attributes() -> str:

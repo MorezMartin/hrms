@@ -11,8 +11,8 @@ une base Frappe.
 | --- | --- |
 | Guide `NAT/5492`, octobre 2021, « L'API DPAE — Guide d'implémentation » | `POST /deposer-dsn/1.0/`, corps gzip, `Content-Type: text/plain`, table d'adressage des services, exemple officiel `FR_DUE_Upload`, rétention des retours (13 mois en consultation, 3 mois au téléchargement), port `8443` des concentrateurs |
 | FAQ `NAT/5493`, « API DPAE » | `service=25` (déclarant direct ou tiers déclarant), `service=98` (concentrateur) ; indicateur de test `1` en XML, `120` en réel ; `C_VERSION=TST` en TXT ; pas de sandbox DPAE distincte — le test se fait sur le service de production en mode test |
-| Swagger « DPAE v1.0.0 » | authentification XML avec `siret`, `nom`, `prenom`, `motdepasse`, `service`, `Content-Type: application/xml` ; jeton ensuite porté par `Authorization: DPAELogin jeton=...` ; dépôt unitaire (un salarié par flux) ; ressources de retours `lister-retours-declarant`, `lister-retours-flux`, `telecharger-retour` |
-| `NAT/5491` | règles de déclaration : NIR de 13 ou 15 caractères avec les cas `2A`/`2B`, département de naissance obligatoire, types de contrat `1`/`2`/`3`, fenêtre de date d'embauche, service de santé obligatoire sauf CTT |
+| Swagger « DPAE v1.0.0 » | authentification XML avec `siret`, `nom`, `prenom`, `motdepasse`, `service`, `Content-Type: application/xml` ; jeton ensuite porté par `Authorization: DPAELogin jeton=...` ; dépôt unitaire (un salarié par flux) ; ressources de retours `lister-retours-declarant`, `lister-retours-flux`, `telecharger-retour` ; dates de chemin `yyyyMMddHHmmss` (14 chiffres, 24 h) ; `idFlux` 1–50 caractères, `idRetour` 1–10 |
+| `NAT/5491` | règles de déclaration : NIR de 13 ou 15 caractères avec les cas `2A`/`2B` et cohérence sexe/année/mois avec l'identité déclarée, département de naissance obligatoire, types de contrat **`1` = CDD, `2` = CDI, `3` = CTT**, date d'embauche à ±1 an de la déclaration (une date passée dans cette fenêtre est admise), service de santé référencé ou `MT01`/`MT999`, obligatoire sauf CTT |
 
 **Limite de vérification.** Les hôtes `*.urssaf.fr` sont injoignables depuis
 l'atelier de forge : la connexion TCP vers `depot.dpae-edi.urssaf.fr:443` et vers
@@ -47,11 +47,14 @@ construction d'un `DpaeClient`.
 | Retours — téléchargement | `GET` | `/telecharger-retour/1.0/{idFlux}/{idRetour}` |
 
 Les trois services de retours sont des **GET sans corps**, avec paramètres de
-chemin. Les dates doivent être des jours `YYYY-MM-DD` réels et les identifiants
-un unique segment alphanumérique (lettres, chiffres, `.`, `_`, `-`) ; toute autre
-valeur lève `DpaeRequestError` **avant** la construction de l'URL, donc avant tout
-appel réseau. Après authentification, chaque appel porte
-`Authorization: DPAELogin jeton=...`.
+chemin. Les dates suivent le format Swagger `yyyyMMddHHmmss` (14 chiffres,
+horloge 24 h) — un `YYYY-MM-DD` est refusé. Les identifiants sont bornés aux
+longueurs Swagger (`idFlux` 1–50, `idRetour` 1–10) puis **percent-encodés** sans
+charset restrictif : `FLUX 2026/01` devient `FLUX%202026%2F01` et reste un seul
+segment. Seuls les jetons de traversée `.` et `..` sont refusés, l'encodage ne
+pouvant pas les neutraliser. Toute valeur inutilisable lève `DpaeRequestError`
+**avant** la construction de l'URL, donc avant tout appel réseau. Après
+authentification, chaque appel porte `Authorization: DPAELogin jeton=...`.
 
 ## Utilisation
 
@@ -75,7 +78,7 @@ dues = DpaeDues(
 				surname="TEST",
 				christian_name="Alain",
 				sex_code="1",
-				nir="1000000000000",  # ou les 15 caractères avec la clé
+				nir="1700175000000",  # ou les 15 caractères avec la clé
 				nir_key="99",
 				birth_date="1970-01-01",
 				birth_town="PARIS",
@@ -84,7 +87,7 @@ dues = DpaeDues(
 			contract=Contract(
 				start_date="2015-07-17",
 				start_time="12:30:00",
-				contract_type="1",  # 1 CDI, 2 CDD, 3 CTT
+				contract_type="2",  # 1 CDD, 2 CDI, 3 CTT
 				nature_code="CDI",  # valeur de FR_Contract.Nature.Code
 				health_service_code="387",  # sauf CTT
 				end_date="2015-09-15",
@@ -106,7 +109,7 @@ config = DpaeConfig(
 client = DpaeClient(config)
 client.authenticate()  # jeton gardé en mémoire seulement
 client.deposit(payload)  # POST gzip -> /deposer-dsn/1.0/
-client.list_returns_by_declarant("2026-01-05", "2026-02-05")
+client.list_returns_by_declarant("20260105123000", "20260205123000")
 client.list_returns_by_flux("FLUX-1")
 client.download_return("FLUX-1", "RET-1")
 ```
@@ -145,7 +148,7 @@ l'indicateur `120` tant que `DpaeConfig.allow_real_deposit` n'est pas explicitem
 | `list_declarant_path` | `/lister-retours-declarant/1.0` | ressource de consultation par déclarant |
 | `list_flux_path` | `/lister-retours-flux/1.0` | ressource de consultation par flux |
 | `download_path` | `/telecharger-retour/1.0` | ressource de téléchargement |
-| `auth_root_element` | `Authentication` | racine XML de l'authentification — **hypothèse à confirmer** avec le compte abonné |
+| `auth_root_element` | `identifiants` | racine XML de l'authentification — **hypothèse à confirmer** avec le compte abonné ; `Authentication` n'est délibérément pas conservé |
 | `concentrator_port` | `None` | port `8443` pour un concentrateur, appliqué au dépôt et aux retours — jamais à l'authentification |
 | `timeout` | `30.0` | délai HTTP en secondes |
 | `allow_real_deposit` | `False` | autorise un dépôt portant l'indicateur `120` |
@@ -171,26 +174,29 @@ allow_multiple_employees=False)` couvre l'exemple officiel et les règles
 | `employer.phone_number` | facultatif, encodable en `ISO-8859-1` |
 | `employee.surname`, `employee.christian_name` | présents, sans espace de bord |
 | `employee.sex_code` | `1` ou `2` |
-| `employee.nir` | présent, **13 caractères ou 15** avec la clé ; structure : sexe (1/2), date, département (dont 2A/2B), commune, ordre |
+| `employee.nir` | présent, **13 caractères ou 15** avec la clé ; structure : sexe (1/2), année, mois, département (dont 2A/2B), commune, ordre ; **le sexe, l'année et le mois doivent concorder avec `sex_code` et `birth_date`**, et le mois doit être 01–12 |
 | `employee.nir_key` | requise si le NIR fait 13 caractères ; pour un NIR de 15, la clé est dans la valeur et une clé fournie doit concorder |
 | `employee.birth_date` | date `YYYY-MM-DD` réelle |
 | `employee.birth_town` | présent |
 | `employee.birth_department_code` | **obligatoire** ; `75`, `2A`, `971` |
-| `contract.start_date` | date `YYYY-MM-DD` réelle, dans la fenêtre d'embauche |
+| `contract.start_date` | date `YYYY-MM-DD` réelle, dans la fenêtre **±1 an** autour de `declared_on` |
 | `contract.start_time` | `HH:MM` ou `HH:MM:SS`, valeurs dans les bornes |
-| `contract.contract_type` | **`1` (CDI), `2` (CDD) ou `3` (CTT)** |
+| `contract.contract_type` | **`1` (CDD), `2` (CDI) ou `3` (CTT)** |
 | `contract.nature_code` | présent, sans espace (valeur de `FR_Contract.Nature.Code`) |
-| `contract.health_service_code` | présent et numérique, **sauf pour un CTT (`contract_type = 3`)** |
+| `contract.health_service_code` | présent : code référencé (chiffres) ou `MT01`/`MT999` ; **facultatif pour un CTT (`contract_type = 3`)** |
 | `contract.end_date` | facultatif ; date `YYYY-MM-DD` si fournie |
 | `employee_groups` | **un seul salarié par flux** par défaut (dépôt unitaire) |
 
-La **fenêtre d'embauche** (`HIRE_WINDOW_DAYS = 8`) exige que la date de début
-tombe entre la date de déclaration et huit jours après elle. `declared_on`
-accepte une `date` ou une chaîne `YYYY-MM-DD` ; il vaut `date.today()` par défaut
-et reste injectable pour rejouer un dossier passé de façon déterministe.
-`enforce_hire_window=False` est une décision explicite de l'appelant, jamais un
-repli silencieux. La multi-embauche (`allow_multiple_employees=True`) n'est
-admise qu'une fois validée contractuellement.
+La **fenêtre d'embauche** (`HIRE_WINDOW_YEARS = 1`) exige que la date de début
+tombe entre un an avant et un an après la date de déclaration, **bornes
+incluses**. Une date d'embauche passée dans cette fenêtre est légitime : la règle
+DSN des 8 jours ne s'applique pas à la DPAE et n'est pas importée ici.
+`declared_on` accepte une `date` ou une chaîne `YYYY-MM-DD` ; il vaut
+`date.today()` par défaut et reste injectable pour rejouer un dossier passé de
+façon déterministe. `enforce_hire_window=False` est une décision explicite de
+l'appelant, jamais un repli silencieux. La multi-embauche
+(`allow_multiple_employees=True`) n'est admise qu'une fois validée
+contractuellement.
 
 Toutes les valeurs texte doivent être encodables en `ISO-8859-1`, sinon le champ
 est rejeté. Une valeur absente n'est jamais remplacée : l'élément correspondant
@@ -209,7 +215,11 @@ décomposition de la valeur fournie, pas une fabrication.
   (`DpaeResponse`, `DpaeHttpError.status` / `.body`) sans être recopiées en log ;
 - aucun identifiant réel, aucun NIR réel et aucun jeton ne figure dans ce dépôt :
   les fixtures reprennent les valeurs fictives de l'exemple public
-  (`99999999999999`, `1000000000000`) et des mots de passe manifestement faux.
+  (`99999999999999`) et des mots de passe manifestement faux. Le NIR de la
+  fixture est fictif et cohérent (`1700175000000`, clé `99`, pour un homme né le
+  1970-01-01) : le placeholder `1000000000000` de l'exemple public, dont le mois
+  de naissance `00` contredit sa propre date, ne satisfait plus les contrôles de
+  cohérence `NAT/5491`.
 
 ## Tests
 
@@ -227,12 +237,15 @@ sous-processus que l'import du paquet ne déclenche aucun appel réseau. Le paqu
 est chargé par chemin de fichier — sans importer `hrms`, dont l'`__init__`
 requiert Frappe — ce qui prouve l'absence de dépendance à Frappe.
 
-`test_red_controls.py` verrouille les défauts corrigés : chaque test y échoue sur
-le commit précédent (`2cafaf0`) et passe sur la version courante — POST avec corps
-pour les retours, chemins inventés, `text/plain` à l'authentification, NIR
-restreint à 13 chiffres, département de naissance facultatif, type de contrat non
-contrôlé, service de santé imposé même en CTT, fenêtre d'embauche ignorée,
-multi-embauche implicite.
+`test_red_controls.py` verrouille les défauts corrigés : chaque contrôle y échoue
+sur le livrable précédent (`ab674a5`) et passe sur la version courante — types de
+contrat inversés (`1` CDI / `2` CDD), fenêtre de 8 jours refusant toute date
+passée, dates de consultation `YYYY-MM-DD`, identifiants non bornés, charset
+restrictif au lieu du percent-encodage, racine d'authentification
+`Authentication`, NIR sans cohérence sexe/année/mois, `MT01`/`MT999` refusés,
+indicateur réel invisible derrière un namespace et XML malformé ou ambigu envoyé
+au lieu d'être refusé. Il se rejoue sur l'ancien livrable avec
+`DPAE_PACKAGE_DIR=<paquet extrait>`.
 
 ## Limites et points à confirmer
 
@@ -242,17 +255,17 @@ multi-embauche implicite.
 2. **Format TXT non implémenté.** Le format à plat (990 caractères) n'est pas
    livré ; seul le XML l'est. `C_VERSION=TST` en TXT n'est donc pas géré.
 3. **Racine d'authentification — à confirmer.** Le guide `NAT/5492` ne montre pas
-   le corps d'authentification et le Swagger n'a pas pu être lu. `Authentication`
-   est une hypothèse, modifiable via `auth_root_element` ; c'est le premier point
-   à confirmer avec le compte abonné.
+   le corps d'authentification et le Swagger n'a pas pu être lu. `identifiants`
+   est l'hypothèse de travail reprise du contrat, modifiable via
+   `auth_root_element` ; c'est le premier point à confirmer avec le compte abonné.
 4. **Vocabulaire de `FR_Contract.Nature.Code` — à confirmer.** Seul l'exemple
    officiel publie une valeur (`CDI`). `nature_code` est donc fourni par
    l'appelant et rendu tel quel ; le type `NAT/5491` (`1`/`2`/`3`) est un champ
    distinct, utilisé par la validation et **non rendu** dans le XML, faute de
    vocabulaire publié.
-5. **Fenêtre d'embauche — à confirmer.** `HIRE_WINDOW_DAYS = 8` et la règle
-   « avant l'embauche ou le jour même » viennent de `NAT/5491` tel que relayé par
-   le contrat ; le document n'a pas pu être relu.
+5. **Fenêtre d'embauche — à confirmer.** La fenêtre `±1 an` autour de
+   `declared_on` vient de `NAT/5491` tel que relayé par le contrat ; le document
+   `NAT/5491` n'a pas pu être relu depuis l'atelier.
 6. **Multi-embauche désactivée.** Le Swagger décrit un dépôt unitaire ; le socle
    refuse plus d'un salarié par flux tant que la multi-embauche n'est pas validée.
 7. **Aucun dépôt réel effectué.** Le socle n'a jamais été exécuté contre

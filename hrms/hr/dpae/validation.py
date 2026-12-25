@@ -8,9 +8,12 @@ Two layers:
   SIRET, APE/NAF, URSSAF code, employer address, identity, NIR and key, birth,
   contract, start date and time, occupational health service;
 * the ``NAT/5491`` controls relayed by the amended contract — NIR of 13 or 15
-  characters including the ``2A``/``2B`` cases, mandatory birth department,
-  contract types ``1``/``2``/``3``, hire date inside the documented window and
-  occupational health service mandatory except for a CTT.
+  characters including the ``2A``/``2B`` cases, with the sex digit and the
+  month/year of the NIR checked against the declared identity; mandatory birth
+  department; contract types ``1=CDD``, ``2=CDI``, ``3=CTT``; hire date inside
+  plus or minus one year of the declaration (a past date inside that window is
+  accepted); and an occupational health service — referenced code or
+  ``MT01``/``MT999`` — mandatory except for a CTT.
 
 Nothing is repaired, defaulted or invented: every rejection names the offending
 field, and validation is a pure function of the payload plus the reference date
@@ -27,7 +30,8 @@ from .constants import (
 	CONTRACT_TYPE_CTT,
 	CONTRACT_TYPE_LABELS,
 	CONTRACT_TYPES,
-	HIRE_WINDOW_DAYS,
+	HEALTH_SERVICE_SPECIAL_CODES,
+	HIRE_WINDOW_YEARS,
 	MAX_EMPLOYEES_PER_FLOW,
 	NIR_LENGTHS,
 )
@@ -41,9 +45,15 @@ POSTAL_CODE_RE = re.compile(r"^\d{5}$")
 
 #: A NIR base is 13 characters: sex (1), year (2), month (2), department (2 or
 #: ``2A``/``2B``), commune (3), order (3). With the 2-character key appended it
-#: is 15 characters (``NAT/5491``).
-NIR_BASE_RE = re.compile(r"^[12]\d{4}(\d{2}|2[AB])\d{6}$")
+#: is 15 characters (``NAT/5491``). The month is captured so it can be checked
+#: against ``birth_date`` below.
+NIR_BASE_RE = re.compile(r"^([12])(\d{2})(\d{2})(\d{2}|2[AB])\d{6}$")
 NIR_KEY_RE = re.compile(r"^\d{2}$")
+
+#: A referenced occupational-health code is numeric; ``MT01``/``MT999`` are the
+#: two generic markers (``NAT/5491``).
+HEALTH_SERVICE_RE = re.compile(r"^\d+$")
+HEALTH_SERVICE_SPECIAL_RE = re.compile(r"^MT(01|999)$")
 
 #: Birth department: ``75``, ``971``, or ``2A``/``2B`` for Corsica.
 DEPARTMENT_RE = re.compile(r"^(\d{2,3}|2[AB])$")
@@ -52,7 +62,6 @@ DEPARTMENT_RE = re.compile(r"^(\d{2,3}|2[AB])$")
 #: forms on recent Pythons, so the shape is pinned here first.
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_RE = re.compile(r"^\d{2}:\d{2}(:\d{2})?$")
-DIGITS_RE = re.compile(r"^\d+$")
 
 #: DSN sex codes: 1 = male, 2 = female.
 SEX_CODES = frozenset({"1", "2"})
@@ -141,6 +150,15 @@ def resolve_reference_date(value) -> datetime.date:
 	raise DpaeConfigError(f"declared_on must be a date or an ISO date (YYYY-MM-DD), got {value!r}")
 
 
+def shift_years(value: datetime.date, years: int) -> datetime.date:
+	"""Move ``value`` by whole years, clamping 29 February to 28 February."""
+
+	try:
+		return value.replace(year=value.year + years)
+	except ValueError:
+		return value.replace(year=value.year + years, day=28)
+
+
 def split_nir(nir, nir_key=None) -> tuple[str, str | None]:
 	"""Split a NIR into its 13-character base and its 2-character key.
 
@@ -182,6 +200,48 @@ def _validate_employer(issues: list[ValidationIssue], dues: DpaeDues) -> None:
 		_check_latin1(issues, "employer.phone_number", employer.phone_number)
 
 
+def _parse_date(value) -> datetime.date | None:
+	"""Silently read a ``YYYY-MM-DD`` value; ``None`` when absent or unusable."""
+
+	if _blank(value):
+		return None
+	text = str(value)
+	if not DATE_RE.match(text):
+		return None
+	try:
+		return datetime.date.fromisoformat(text)
+	except ValueError:
+		return None
+
+
+def _validate_nir_coherence(issues: list[ValidationIssue], prefix: str, employee, match) -> None:
+	"""Check the sex digit and the birth month/year carried by the NIR."""
+
+	field = f"{prefix}.employee.nir"
+	sex_digit, year, month = match.group(1), match.group(2), match.group(3)
+
+	sex_code = None if _blank(employee.sex_code) else str(employee.sex_code).strip()
+	if sex_code is not None and sex_code != sex_digit:
+		_add(
+			issues,
+			field,
+			f"NIR sex digit {sex_digit} does not match the declared sex code {sex_code!r}",
+		)
+
+	month_number = int(month)
+	if not 1 <= month_number <= 12:
+		_add(issues, field, f"invalid NIR birth month {month!r} (expected 01 to 12)")
+		return
+
+	birth = _parse_date(employee.birth_date)
+	if birth is not None and (birth.year % 100 != int(year) or birth.month != month_number):
+		_add(
+			issues,
+			field,
+			f"NIR birth {year}{month} does not match the declared birth date {birth.isoformat()}",
+		)
+
+
 def _validate_nir(issues: list[ValidationIssue], prefix: str, employee) -> None:
 	field = f"{prefix}.employee.nir"
 	if not _check_required(issues, field, employee.nir, "NIR"):
@@ -192,12 +252,16 @@ def _validate_nir(issues: list[ValidationIssue], prefix: str, employee) -> None:
 		_add(issues, field, "invalid NIR length (expected 13 characters, or 15 with the key appended)")
 		return
 
-	if not NIR_BASE_RE.match(text[:13]):
+	structural = NIR_BASE_RE.match(text[:13])
+	if not structural:
 		_add(
 			issues,
 			field,
-			"invalid NIR structure (sex 1/2, birth date, department including 2A/2B, commune, order)",
+			"invalid NIR structure (sex 1/2, birth year and month, department including 2A/2B, "
+			"commune, order)",
 		)
+	else:
+		_validate_nir_coherence(issues, prefix, employee, structural)
 
 	embedded_key = text[13:] if len(text) == NIR_LENGTHS[1] else None
 	if embedded_key is not None and not NIR_KEY_RE.match(embedded_key):
@@ -249,20 +313,28 @@ def _validate_employee(issues: list[ValidationIssue], prefix: str, employee) -> 
 def _check_hire_window(
 	issues: list[ValidationIssue], field: str, start: datetime.date, declared_on: datetime.date
 ) -> None:
-	delta = (start - declared_on).days
-	if delta < 0:
+	"""``NAT/5491``: the hire date sits within plus or minus one year.
+
+	A hire date in the past is legitimate as long as it stays inside that window;
+	the DSN-specific 8-day rule is deliberately not imported here. Both bounds are
+	inclusive.
+	"""
+
+	earliest = shift_years(declared_on, -HIRE_WINDOW_YEARS)
+	latest = shift_years(declared_on, HIRE_WINDOW_YEARS)
+	if start < earliest:
 		_add(
 			issues,
 			field,
-			f"start date is {abs(delta)} day(s) before the declaration date "
-			f"({declared_on.isoformat()}): a DPAE is filed before the hire or on the day itself",
+			f"start date {start.isoformat()} is more than {HIRE_WINDOW_YEARS} year(s) before the "
+			f"declaration date ({declared_on.isoformat()}): the window opens on {earliest.isoformat()}",
 		)
-	elif delta > HIRE_WINDOW_DAYS:
+	elif start > latest:
 		_add(
 			issues,
 			field,
-			f"start date is {delta} day(s) after the declaration date ({declared_on.isoformat()}), "
-			f"beyond the {HIRE_WINDOW_DAYS}-day registration window",
+			f"start date {start.isoformat()} is more than {HIRE_WINDOW_YEARS} year(s) after the "
+			f"declaration date ({declared_on.isoformat()}): the window closes on {latest.isoformat()}",
 		)
 
 
@@ -298,6 +370,7 @@ def _validate_contract(
 
 	health_field = f"{prefix}.contract.health_service_code"
 	is_ctt = str(contract.contract_type).strip() == CONTRACT_TYPE_CTT
+	special = ", ".join(HEALTH_SERVICE_SPECIAL_CODES)
 	if _blank(contract.health_service_code):
 		if not is_ctt:
 			_add(
@@ -306,8 +379,13 @@ def _validate_contract(
 				"missing required health service code (mandatory except for a CTT contract)",
 			)
 	elif _check_required(issues, health_field, contract.health_service_code, "health service code"):
-		if not DIGITS_RE.match(str(contract.health_service_code)):
-			_add(issues, health_field, "health service code must be numeric")
+		text = str(contract.health_service_code)
+		if not HEALTH_SERVICE_RE.match(text) and not HEALTH_SERVICE_SPECIAL_RE.match(text):
+			_add(
+				issues,
+				health_field,
+				f"health service code must be a referenced code (digits) or one of {special}",
+			)
 
 	_check_date(issues, f"{prefix}.contract.end_date", contract.end_date, required=False)
 

@@ -9,13 +9,19 @@ Three jobs:
   dependency;
 * provide a real HTTP server bound to ``127.0.0.1`` so the transport tests use an
   actual socket, real headers and real gzip bytes instead of a tolerant mock;
-* build the two fictive fixtures: the official ``FR_DUE_Upload`` example of the
-  guide NAT/5492 (fixed 2015 dates, replayed with an explicit reference date)
-  and the same declaration moved into the current hire window.
+* build the two fictive fixtures: the ``FR_DUE_Upload`` shape of the official
+  example of the guide NAT/5492 (fixed 2015 dates, replayed with an explicit
+  reference date) and the same declaration moved into the current hire window.
 
-Every value below is fictive. The SIRET, NIR and address values are the ones of
-the public ``FR_DUE_Upload`` example of the guide NAT/5492, and the password and
+Every value below is fictive. The SIRET, address and identity values are the ones
+of the public ``FR_DUE_Upload`` example of the guide NAT/5492, and the password and
 token are obvious placeholders — no real credential, no real employee data.
+
+The public example carries the placeholder NIR ``1000000000000`` (a birth month of
+``00``, incoherent with its own 1970-01-01 birth date). Since the socle now
+enforces the ``NAT/5491`` coherence between the NIR and the declared identity, the
+fixture keeps the same person — male, born 1970-01-01 in Paris, department 75 —
+but uses a NIR built from it: ``1700175000000`` with the key ``99``.
 
 ``DPAE_PACKAGE_DIR`` replays the suite against another copy of the package; it is
 used only to prove that the red controls fail on the previous implementation.
@@ -48,8 +54,9 @@ FAKE_PASSWORD = "mot-de-passe-fictif-loopback"
 AUTH_PATH = "/authentifier_dpae"
 
 #: The official example is filed on 2015-07-10 for a hire on 2015-07-17, i.e.
-#: inside the documented registration window. Tests reuse this reference date so
-#: the window is replayed deterministically instead of depending on ``today``.
+#: well inside the plus-or-minus-one-year window of ``NAT/5491``. Tests reuse this
+#: reference date so the window is replayed deterministically instead of depending
+#: on ``today``.
 OFFICIAL_REFERENCE = datetime.date(2015, 7, 10)
 OFFICIAL_START_DATE = "2015-07-17"
 OFFICIAL_END_DATE = "2015-09-15"
@@ -93,7 +100,7 @@ def _construct(cls, **values):
 # --- fictive fixtures --------------------------------------------------------
 
 #: Values of the public example, reused verbatim. ``contract_type`` is the
-#: NAT/5491 control (1 CDI) and ``nature_code`` the label shown by the example.
+#: NAT/5491 control (2 CDI) and ``nature_code`` the label shown by the example.
 EMPLOYER_VALUES = {
 	"siret": "99999999999999",
 	"ape_code": "8110Z",
@@ -108,7 +115,7 @@ EMPLOYEE_VALUES = {
 	"surname": "TEST",
 	"christian_name": "Alain",
 	"sex_code": "1",
-	"nir": "1000000000000",
+	"nir": "1700175000000",
 	"nir_key": "99",
 	"birth_date": "1970-01-01",
 	"birth_town": "PARIS",
@@ -118,7 +125,7 @@ EMPLOYEE_VALUES = {
 CONTRACT_VALUES = {
 	"start_date": OFFICIAL_START_DATE,
 	"start_time": "12:30:00",
-	"contract_type": "1",
+	"contract_type": "2",
 	"nature_code": "CDI",
 	"health_service_code": "387",
 	"end_date": OFFICIAL_END_DATE,

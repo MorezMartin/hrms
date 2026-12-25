@@ -52,7 +52,7 @@ class TestNoExternalCall(unittest.TestCase):
 
 			client.authenticate()
 			client.deposit(support.build_flow())
-			client.list_returns_by_declarant("2026-01-05", "2026-02-05")
+			client.list_returns_by_declarant("20260105123000", "20260205123000")
 			client.list_returns_by_flux("FLUX-1")
 			client.download_return("FLUX-1", "RET-1")
 

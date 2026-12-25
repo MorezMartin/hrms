@@ -140,7 +140,7 @@ class TestXmlShape(unittest.TestCase):
 		self.assertEqual(values["FR_Organization.APE.Code"], "8110Z")
 		self.assertEqual(values["FR_Employer.URSSAF.Code"], "257")
 		self.assertEqual(values["FR_PersonIdentity.Surname.Text"], "TEST")
-		self.assertEqual(values["FR_NNI.NIR.Identifier"], "1000000000000")
+		self.assertEqual(values["FR_NNI.NIR.Identifier"], "1700175000000")
 		self.assertEqual(values["FR_NNI.NIRKey.Text"], "99")
 		self.assertEqual(values["FR_Birth.Date"], "1970-01-01")
 		self.assertEqual(values["FR_Contract.StartContract.Date"], "2015-07-17")
@@ -158,27 +158,27 @@ class TestNirRendering(unittest.TestCase):
 	def test_fifteen_character_nir_is_split_into_identifier_and_key(self):
 		dues = support.official_example_dues()
 		employee = dues.employee_groups[0].employee
-		employee.nir = "100000000000099"
+		employee.nir = "170017500000099"
 		employee.nir_key = None
 
 		root = ET.fromstring(support.build_flow(dues))
-		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1000000000000")
+		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1700175000000")
 		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), "99")
 
 	def test_thirteen_character_nir_keeps_the_separate_key(self):
 		dues = support.official_example_dues()
 		employee = dues.employee_groups[0].employee
-		employee.nir = "1000000000000"
+		employee.nir = "1700175000000"
 		employee.nir_key = "99"
 
 		root = ET.fromstring(support.build_flow(dues))
-		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1000000000000")
+		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1700175000000")
 		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), "99")
 
 	def test_split_nir_invents_nothing(self):
-		self.assertEqual(dpae.split_nir("1000000000000", "99"), ("1000000000000", "99"))
-		self.assertEqual(dpae.split_nir("100000000000099", None), ("1000000000000", "99"))
-		self.assertEqual(dpae.split_nir("1000000000000", None), ("1000000000000", None))
+		self.assertEqual(dpae.split_nir("1700175000000", "99"), ("1700175000000", "99"))
+		self.assertEqual(dpae.split_nir("170017500000099", None), ("1700175000000", "99"))
+		self.assertEqual(dpae.split_nir("1700175000000", None), ("1700175000000", None))
 
 
 class TestTestModeGate(unittest.TestCase):

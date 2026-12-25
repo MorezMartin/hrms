@@ -66,12 +66,13 @@ class TestGuideDefaults(unittest.TestCase):
 		self.assertEqual(config.auth_endpoint(), "https://mon.urssaf.fr/authentifier_dpae")
 		self.assertEqual(config.deposit_endpoint(), "https://depot.dpae-edi.urssaf.fr/deposer-dsn/1.0/")
 		self.assertEqual(
-			config.list_returns_declarant_endpoint("2026-01-05"),
-			"https://consultation.dpae-edi.urssaf.fr/lister-retours-declarant/1.0/2026-01-05",
+			config.list_returns_declarant_endpoint("20260105123000"),
+			"https://consultation.dpae-edi.urssaf.fr/lister-retours-declarant/1.0/20260105123000",
 		)
 		self.assertEqual(
-			config.list_returns_declarant_endpoint("2026-01-05", "2026-02-05"),
-			"https://consultation.dpae-edi.urssaf.fr/lister-retours-declarant/1.0/2026-01-05/2026-02-05",
+			config.list_returns_declarant_endpoint("20260105123000", "20260205123000"),
+			"https://consultation.dpae-edi.urssaf.fr/lister-retours-declarant/1.0"
+			"/20260105123000/20260205123000",
 		)
 		self.assertEqual(
 			config.list_returns_flux_endpoint("FLUX-1"),
@@ -84,6 +85,25 @@ class TestGuideDefaults(unittest.TestCase):
 		self.assertEqual(config.service, "25")
 		self.assertFalse(config.allow_real_deposit)
 
+	def test_consultation_dates_use_the_swagger_format(self):
+		# 14 digits, 24-hour clock; the services do not accept an ISO date.
+		self.assertEqual(dpae.CONSULT_DATETIME_FORMAT, "%Y%m%d%H%M%S")
+		config = _config()
+		self.assertIn("/20260105235959", config.list_returns_declarant_endpoint("20260105235959"))
+		with self.assertRaises(dpae.DpaeRequestError):
+			config.list_returns_declarant_endpoint("2026-01-05")
+
+	def test_identifier_lengths_follow_the_swagger(self):
+		self.assertEqual(dpae.ID_FLUX_MAX_LENGTH, 50)
+		self.assertEqual(dpae.ID_RETOUR_MAX_LENGTH, 10)
+		config = _config()
+		self.assertTrue(config.list_returns_flux_endpoint("F" * 50))
+		with self.assertRaises(dpae.DpaeRequestError):
+			config.list_returns_flux_endpoint("F" * 51)
+		self.assertTrue(config.download_return_endpoint("F", "R" * 10))
+		with self.assertRaises(dpae.DpaeRequestError):
+			config.download_return_endpoint("F", "R" * 11)
+
 	def test_paths_are_configurable(self):
 		config = _config(
 			list_declarant_path="/retours/declarant/1.0",
@@ -91,7 +111,8 @@ class TestGuideDefaults(unittest.TestCase):
 			download_path="/retours/fichier/1.0",
 		)
 		self.assertIn(
-			"/retours/declarant/1.0/2026-01-05", config.list_returns_declarant_endpoint("2026-01-05")
+			"/retours/declarant/1.0/20260105123000",
+			config.list_returns_declarant_endpoint("20260105123000"),
 		)
 		self.assertIn("/retours/flux/1.0/FLUX-1", config.list_returns_flux_endpoint("FLUX-1"))
 		self.assertIn("/retours/fichier/1.0/F/R", config.download_return_endpoint("F", "R"))
@@ -102,8 +123,8 @@ class TestConcentratorPort(unittest.TestCase):
 		config = _config(service="98", concentrator_port=8443)
 		self.assertEqual(config.deposit_endpoint(), "https://depot.dpae-edi.urssaf.fr:8443/deposer-dsn/1.0/")
 		self.assertEqual(
-			config.list_returns_declarant_endpoint("2026-01-05"),
-			"https://consultation.dpae-edi.urssaf.fr:8443/lister-retours-declarant/1.0/2026-01-05",
+			config.list_returns_declarant_endpoint("20260105123000"),
+			"https://consultation.dpae-edi.urssaf.fr:8443/lister-retours-declarant/1.0/20260105123000",
 		)
 		self.assertEqual(
 			config.list_returns_flux_endpoint("FLUX-1"),
@@ -160,9 +181,12 @@ class TestConfigValidation(unittest.TestCase):
 				_config(**{name: "retours/1.0"})
 
 	def test_auth_root_element_default_is_a_hypothesis(self):
+		# ``identifiants`` is the work hypothesis of the Swagger; ``Authentication``
+		# is explicitly not kept as a default.
 		config = _config()
-		self.assertEqual(config.auth_root_element, "Authentication")
+		self.assertEqual(config.auth_root_element, "identifiants")
 		self.assertEqual(config.auth_root_element, dpae.DEFAULT_AUTH_ROOT_ELEMENT)
+		self.assertNotEqual(dpae.DEFAULT_AUTH_ROOT_ELEMENT, "Authentication")
 		self.assertEqual(_config(auth_root_element="Authentification").auth_root_element, "Authentification")
 		for value in ("", "  ", "1bad", "bad name", "bad<name>", None, 42):
 			with self.subTest(value=value), self.assertRaises(dpae.DpaeConfigError):
@@ -194,27 +218,59 @@ class TestBuildEndpoint(unittest.TestCase):
 
 
 class TestParameterEncoding(unittest.TestCase):
-	def test_dates_must_be_real_iso_days(self):
-		for value in ("2026-01-05", "2024-02-29"):
+	def test_dates_are_swagger_date_times(self):
+		for value in ("20260105123000", "20240229235959", "20261231000000"):
 			with self.subTest(value=value):
-				self.assertEqual(dpae.encode_path_date(value, "d"), value)
-		for value in ("2026-02-30", "2026-1-5", "05/01/2026", "", None, 20260105, "2026-01-05/x"):
+				self.assertEqual(dpae.encode_path_datetime(value, "d"), value)
+		for value in (
+			"2026-01-05",
+			"20260105",
+			"2026010512300",
+			"202601051230000",
+			"20261305123000",
+			"20260105246000",
+			"20260230235959",
+			"",
+			None,
+			20260105123000,
+			"20260105123000/x",
+		):
 			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
-				dpae.encode_path_date(value, "d")
+				dpae.encode_path_datetime(value, "d")
 
-	def test_identifiers_must_be_a_single_safe_segment(self):
-		self.assertEqual(dpae.encode_path_id("FLUX_2026.01-01", "id"), "FLUX_2026.01-01")
-		for value in ("", None, "A/B", "A B", "../x", "A?x", "A#y", "-lead"):
+	def test_the_iso_date_helper_is_gone(self):
+		# The old helper accepted YYYY-MM-DD, a format the services do not take.
+		self.assertFalse(hasattr(dpae, "encode_path_date"))
+
+	def test_spaces_and_slashes_are_percent_encoded_not_filtered(self):
+		# No restrictive charset: the value stays one segment through encoding.
+		self.assertEqual(dpae.encode_path_id("A B", "id", 50), "A%20B")
+		self.assertEqual(dpae.encode_path_id("A/B", "id", 50), "A%2FB")
+		self.assertEqual(dpae.encode_path_id("FLUX 2026/01", "id", 50), "FLUX%202026%2F01")
+		self.assertEqual(dpae.encode_path_id("FLUX_2026.01-01", "id", 50), "FLUX_2026.01-01")
+
+	def test_identifiers_are_bounded_by_length(self):
+		self.assertEqual(len(dpae.encode_path_id("F" * 50, "id", 50)), 50)
+		for value in ("", " ", None, 42):
 			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
-				dpae.encode_path_id(value, "id")
+				dpae.encode_path_id(value, "id", 50)
+		for value in ("F" * 51, "R" * 11):
+			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
+				dpae.encode_path_id(value, "id", 10)
+
+	def test_traversal_tokens_are_refused(self):
+		# Percent-encoding leaves '.' and '..' untouched, so they cannot be kept.
+		for value in (".", ".."):
+			with self.subTest(value=value), self.assertRaises(dpae.DpaeRequestError):
+				dpae.encode_path_id(value, "id", 50)
 
 	def test_error_messages_name_the_parameter(self):
 		with self.assertRaises(dpae.DpaeRequestError) as raised:
-			dpae.encode_path_date("nope", "date_debut")
+			dpae.encode_path_datetime("nope", "date_debut")
 		self.assertIn("date_debut", str(raised.exception))
 
 		with self.assertRaises(dpae.DpaeRequestError) as raised:
-			dpae.encode_path_id("A/B", "id_retour")
+			dpae.encode_path_id("R" * 11, "id_retour", 10)
 		self.assertIn("id_retour", str(raised.exception))
 
 
