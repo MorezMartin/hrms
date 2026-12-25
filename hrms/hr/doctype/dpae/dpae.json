@@ -1,0 +1,319 @@
+{
+ "actions": [],
+ "autoname": "DPAE-.YYYY.-.#####",
+ "creation": "2026-12-25 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "liens_section",
+  "timesheet_detail",
+  "timesheet",
+  "employee",
+  "employee_name",
+  "column_break_liens",
+  "sales_order",
+  "company",
+  "status",
+  "declared_on",
+  "employeur_section",
+  "siret",
+  "ape_code",
+  "urssaf_code",
+  "column_break_employeur",
+  "employer_street_designation",
+  "employer_postal_code",
+  "employer_town",
+  "employer_phone_number",
+  "salarie_section",
+  "surname",
+  "christian_name",
+  "sex_code",
+  "nir",
+  "nir_key",
+  "column_break_salarie",
+  "birth_date",
+  "birth_town",
+  "birth_department_code",
+  "contrat_section",
+  "contract_type",
+  "nature_code",
+  "health_service_code",
+  "column_break_contrat",
+  "start_date",
+  "start_time",
+  "end_date"
+ ],
+ "fields": [
+  {
+   "fieldname": "liens_section",
+   "fieldtype": "Section Break",
+   "label": "Liens"
+  },
+  {
+   "description": "Ligne qui d\u00e9clenche la d\u00e9claration. Une seule DPAE par ligne.",
+   "fieldname": "timesheet_detail",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Ligne de feuille de temps",
+   "options": "Timesheet Detail",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "description": "Feuille de temps de la ligne, v\u00e9rifi\u00e9e \u00e0 la validation.",
+   "fieldname": "timesheet",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Feuille de temps",
+   "options": "Timesheet",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "employee",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Salari\u00e9",
+   "options": "Employee",
+   "reqd": 1
+  },
+  {
+   "fieldname": "employee_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Nom du salari\u00e9",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_liens",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Reprise de la ligne. Une valeur que la ligne ne porte pas est refus\u00e9e : elle n'est jamais v\u00e9rifiable.",
+   "fieldname": "sales_order",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Commande client",
+   "options": "Sales Order"
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Soci\u00e9t\u00e9",
+   "options": "Company",
+   "reqd": 1
+  },
+  {
+   "default": "Brouillon",
+   "description": "Aucun statut de d\u00e9p\u00f4t r\u00e9el : le parcours s'arr\u00eate \u00e0 la validation locale et au XML de test.",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Statut",
+   "options": "Brouillon\nValid\u00e9\nTest",
+   "reqd": 1
+  },
+  {
+   "default": "Today",
+   "description": "Date inject\u00e9e dans la validation (fen\u00eatre d'embauche NAT/5491). Jamais date.today() implicite.",
+   "fieldname": "declared_on",
+   "fieldtype": "Date",
+   "label": "Date de d\u00e9claration",
+   "reqd": 1
+  },
+  {
+   "description": "Champs obligatoires contr\u00f4l\u00e9s par hrms.hr.dpae.validate_dues, pas par reqd : un brouillon doit pouvoir \u00eatre enregistr\u00e9 incomplet.",
+   "fieldname": "employeur_section",
+   "fieldtype": "Section Break",
+   "label": "Employeur"
+  },
+  {
+   "fieldname": "siret",
+   "fieldtype": "Data",
+   "in_standard_filter": 1,
+   "label": "SIRET"
+  },
+  {
+   "fieldname": "ape_code",
+   "fieldtype": "Data",
+   "label": "Code NAF/APE"
+  },
+  {
+   "fieldname": "urssaf_code",
+   "fieldtype": "Data",
+   "label": "Code URSSAF"
+  },
+  {
+   "fieldname": "column_break_employeur",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "employer_street_designation",
+   "fieldtype": "Data",
+   "label": "Adresse de l'employeur (voie)"
+  },
+  {
+   "fieldname": "employer_postal_code",
+   "fieldtype": "Data",
+   "label": "Code postal"
+  },
+  {
+   "fieldname": "employer_town",
+   "fieldtype": "Data",
+   "label": "Commune de l'employeur"
+  },
+  {
+   "fieldname": "employer_phone_number",
+   "fieldtype": "Data",
+   "label": "T\u00e9l\u00e9phone de l'employeur"
+  },
+  {
+   "description": "NIR, cl\u00e9, commune et d\u00e9partement de naissance sont saisis par les RH : aucun n'est d\u00e9duit ni invent\u00e9 au pr\u00e9remplissage.",
+   "fieldname": "salarie_section",
+   "fieldtype": "Section Break",
+   "label": "Salari\u00e9"
+  },
+  {
+   "fieldname": "surname",
+   "fieldtype": "Data",
+   "label": "Nom de naissance"
+  },
+  {
+   "fieldname": "christian_name",
+   "fieldtype": "Data",
+   "label": "Pr\u00e9nom(s)"
+  },
+  {
+   "fieldname": "sex_code",
+   "fieldtype": "Select",
+   "label": "Sexe (1 = masculin, 2 = f\u00e9minin)",
+   "options": "1\n2"
+  },
+  {
+   "fieldname": "nir",
+   "fieldtype": "Data",
+   "label": "NIR (13 ou 15 caract\u00e8res)"
+  },
+  {
+   "fieldname": "nir_key",
+   "fieldtype": "Data",
+   "label": "Cl\u00e9 NIR"
+  },
+  {
+   "fieldname": "column_break_salarie",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "birth_date",
+   "fieldtype": "Date",
+   "label": "Date de naissance"
+  },
+  {
+   "fieldname": "birth_town",
+   "fieldtype": "Data",
+   "label": "Commune de naissance"
+  },
+  {
+   "fieldname": "birth_department_code",
+   "fieldtype": "Data",
+   "label": "D\u00e9partement de naissance"
+  },
+  {
+   "fieldname": "contrat_section",
+   "fieldtype": "Section Break",
+   "label": "Contrat"
+  },
+  {
+   "fieldname": "contract_type",
+   "fieldtype": "Select",
+   "label": "Type de contrat (1 = CDD, 2 = CDI, 3 = CTT)",
+   "options": "1\n2\n3"
+  },
+  {
+   "description": "Vocabulaire non confirm\u00e9 : saisi par les RH, jamais d\u00e9duit du type de contrat.",
+   "fieldname": "nature_code",
+   "fieldtype": "Data",
+   "label": "Nature du contrat (FR_Contract.Nature.Code)"
+  },
+  {
+   "fieldname": "health_service_code",
+   "fieldtype": "Data",
+   "label": "Service de sant\u00e9 au travail"
+  },
+  {
+   "fieldname": "column_break_contrat",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "start_date",
+   "fieldtype": "Date",
+   "label": "Date de d\u00e9but"
+  },
+  {
+   "fieldname": "start_time",
+   "fieldtype": "Data",
+   "label": "Heure de d\u00e9but (HH:MM)"
+  },
+  {
+   "fieldname": "end_date",
+   "fieldtype": "Date",
+   "label": "Date de fin"
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "is_submittable": 0,
+ "links": [],
+ "modified": "2026-12-25 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "HR",
+ "name": "DPAE",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "HR Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "HR User",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "search_fields": "timesheet_detail,employee,sales_order",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "employee_name",
+ "track_changes": 1
+}

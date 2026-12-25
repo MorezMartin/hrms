@@ -1,0 +1,158 @@
+# License: GNU General Public License v3. See license.txt
+
+"""Bench suite of the ``DPAE`` DocType.
+
+Same parcours as ``tests/test_dpae_doctype.py``, played against a real site:
+an employee, a submitted timesheet with one line, the draft created from that
+line, the local validation, the duplicate refusal, the permission refusal and the
+test flow.
+
+    bench --site <site> run-tests --doctype DPAE
+
+The offline suite stays authoritative on this forge, where ``bench`` is not
+installed; this one is the integration counterpart to replay on a site.
+"""
+
+from __future__ import annotations
+
+import frappe
+from frappe.utils import add_days, nowdate
+
+from erpnext.projects.doctype.timesheet.test_timesheet import make_timesheet
+from erpnext.setup.doctype.employee.test_employee import make_employee
+
+from hrms.hr.doctype.dpae.dpae import (
+	STATUS_VALIDATED,
+	create_from_timesheet_detail,
+	generate_test_xml,
+)
+from hrms.tests.utils import HRMSTestSuite
+
+#: Fictive identity, SIRET, address and NIR of the doctype suite: male, born
+#: 1970-01-01 in Paris (department 75), INSEE key 40.
+FICTIVE_NIR = "1700175000000"
+FICTIVE_NIR_KEY = "40"
+
+
+class TestDPAE(HRMSTestSuite):
+	def setUp(self):
+		super().setUp()
+		self.employee = make_employee("dpae_test@example.com", company="_Test Company")
+		self.timesheet = make_timesheet(self.employee, company="_Test Company")
+		self.timesheet_detail = self.timesheet.time_logs[0].name
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def make_declaration(self, **values):
+		doc = create_from_timesheet_detail(self.timesheet_detail)
+		for fieldname, value in values.items():
+			doc.set(fieldname, value)
+		return doc
+
+	def complete(self, status=STATUS_VALIDATED):
+		doc = self.make_declaration()
+		doc.update(
+			{
+				"siret": "12345678901234",
+				"ape_code": "6201Z",
+				"urssaf_code": "751",
+				"employer_street_designation": "1 RUE FICTIVE",
+				"employer_postal_code": "75001",
+				"employer_town": "PARIS",
+				"employer_phone_number": "0102030405",
+				"surname": "DUPONT",
+				"christian_name": "JEAN",
+				"sex_code": "1",
+				"nir": FICTIVE_NIR,
+				"nir_key": FICTIVE_NIR_KEY,
+				"birth_date": "1970-01-01",
+				"birth_town": "PARIS",
+				"birth_department_code": "75",
+				"contract_type": "2",
+				"nature_code": "CDI",
+				"health_service_code": "MT01",
+				"start_date": add_days(nowdate(), -1),
+				"start_time": "09:00",
+				"status": status,
+			}
+		)
+		doc.save()
+		return doc
+
+	def test_draft_is_created_from_the_timesheet_detail(self):
+		doc = create_from_timesheet_detail(self.timesheet_detail)
+
+		self.assertEqual(doc.doctype, "DPAE")
+		self.assertEqual(doc.docstatus, 0)
+		self.assertEqual(doc.timesheet_detail, self.timesheet_detail)
+		self.assertEqual(doc.timesheet, self.timesheet.name)
+		self.assertEqual(doc.employee, self.employee)
+		self.assertEqual(doc.company, self.timesheet.company)
+		self.assertEqual(doc.status, "Brouillon")
+		self.assertEqual(doc.declared_on, nowdate())
+
+	def test_only_read_values_are_prefilled(self):
+		doc = create_from_timesheet_detail(self.timesheet_detail)
+
+		employee = frappe.get_doc("Employee", self.employee)
+		self.assertEqual(doc.surname, employee.last_name)
+		self.assertEqual(doc.christian_name, employee.first_name)
+		self.assertEqual(doc.birth_date, employee.date_of_birth)
+
+		for fieldname in (
+			"nir",
+			"nir_key",
+			"birth_town",
+			"birth_department_code",
+			"siret",
+			"health_service_code",
+		):
+			self.assertFalse(doc.get(fieldname), f"{fieldname} must be entered by HR")
+
+	def test_a_line_is_declared_once(self):
+		create_from_timesheet_detail(self.timesheet_detail)
+
+		with self.assertRaises(frappe.ValidationError):
+			create_from_timesheet_detail(self.timesheet_detail)
+
+	def test_a_complete_declaration_validates(self):
+		doc = self.complete()
+
+		self.assertEqual(doc.status, STATUS_VALIDATED)
+
+	def test_an_incomplete_declaration_cannot_be_validated(self):
+		doc = self.make_declaration()
+		doc.status = STATUS_VALIDATED
+
+		with self.assertRaises(frappe.ValidationError) as raised:
+			doc.save()
+		message = str(raised.exception)
+		self.assertIn("siret", message)
+		self.assertIn("nir", message)
+
+	def test_incoherent_links_are_refused(self):
+		doc = self.make_declaration()
+		doc.timesheet = make_timesheet(make_employee("dpae_other@example.com", company="_Test Company")).name
+
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+
+	def test_the_test_flow_is_rendered_in_test_mode(self):
+		doc = self.complete()
+
+		xml = generate_test_xml(doc.name)
+
+		self.assertIn("<FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>", xml)
+		self.assertIn('encoding="ISO-8859-1"', xml)
+		self.assertEqual(frappe.db.get_value("DPAE", doc.name, "status"), STATUS_VALIDATED)
+
+	def test_only_hr_may_declare_and_render(self):
+		doc = self.complete()
+		frappe.set_user("Guest")
+
+		with self.assertRaises(frappe.PermissionError):
+			create_from_timesheet_detail(self.timesheet_detail)
+		with self.assertRaises(frappe.PermissionError):
+			generate_test_xml(doc.name)
