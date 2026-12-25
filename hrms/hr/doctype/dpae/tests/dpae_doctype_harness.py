@@ -28,7 +28,11 @@ What the double does and does not do:
   ``release_savepoint``, with the semantics Frappe gives them: a snapshot of the
   tables is taken, a rollback restores it and a release forgets it, so a workflow
   that rolls its own work back — or that releases what it no longer needs to roll
-  back — can be proven offline instead of trusted;
+  back — can be proven offline instead of trusted. The direct ``Timesheet
+  Detail`` helpers (:func:`save_direct_detail`, :func:`delete_direct_detail`)
+  take no savepoint of their own: they replay ``validate`` → write → post-write
+  event and hand any exception straight back, so the transaction that restores a
+  refused settlement has to be the controller's, opened before the row moved;
 * it mirrors the Frappe ``Password`` storage: the row keeps the masked
   placeholder (``*****``) and the value goes to a ``__Auth``-like side table that
   only ``Document.get_password`` reads. A controller that prints, copies or
@@ -891,11 +895,6 @@ def complete_declaration(store, detail=DETAIL, **overrides):
 	return doc
 
 
-#: The savepoints these helpers take around a direct row write, one per path.
-DIRECT_SAVE_SAVEPOINT = "test_direct_detail_save"
-DIRECT_DELETE_SAVEPOINT = "test_direct_detail_delete"
-
-
 def _direct_detail_doc(store, name, changes=None, row=None):
 	"""The document Frappe hands to the ``Timesheet Detail`` hooks.
 
@@ -913,53 +912,51 @@ def _direct_detail_doc(store, name, changes=None, row=None):
 	return doc
 
 
-def save_direct_detail(store, name=DETAIL, event="after_insert", **changes):
+def save_direct_detail(store, name=DETAIL, event=None, module=None, **changes):
 	"""Play a direct ``Timesheet Detail`` save the way Frappe orders it.
 
-	One savepoint opens the transaction, ``validate`` runs, the row is written,
-	then ``after_insert`` runs — and any exception rolls the whole thing back and
-	propagates, exactly as a refused save does on a site. That is what makes the
-	atomicity of the deferred invalidation provable offline: a parent write the
-	hook refuses restores the row it was settling.
+	No savepoint of its own. ``validate`` runs first and the controller is the
+	one that opens the transaction, before the row is written — as it must, if a
+	refusal is ever to undo that row. The row is then stored, and the event that
+	follows the write runs: ``after_insert`` for a fresh row, ``on_update`` for an
+	existing one, which is the only event a plain update of a stored line fires.
+
+	An exception is handed back to the caller untouched, with no rollback here.
+	A harness that cleaned up after the controller would hide the defect it is
+	meant to expose: the probe for a refused settlement asserts that the edited
+	row *and* the sheet came back, which is only readable if nothing else undid
+	them. ``module`` replays the same cycle against another ``line_status``
+	module — the red controls execute a former commit through this path.
 	"""
 
-	line_status = store.line_status
+	line_status = module or store.line_status
+	existing = name in store.tables["Timesheet Detail"]
 	doc = _direct_detail_doc(store, name, changes)
-	store.db.savepoint(DIRECT_SAVE_SAVEPOINT)
-	try:
-		line_status.settle_direct_detail_change(doc, "validate")
-		store.tables["Timesheet Detail"][name] = {
-			key: value for key, value in doc.items() if key != "flags"
-		}
-		line_status.settle_direct_detail_change(doc, event)
-	except Exception:
-		store.db.rollback(save_point=DIRECT_SAVE_SAVEPOINT)
-		raise
-	else:
-		store.db.release_savepoint(DIRECT_SAVE_SAVEPOINT)
+	line_status.settle_direct_detail_change(doc, "validate")
+	store.tables["Timesheet Detail"][name] = {
+		key: value for key, value in doc.items() if key != "flags"
+	}
+	line_status.settle_direct_detail_change(
+		doc, event or ("on_update" if existing else "after_insert")
+	)
 	return doc
 
 
-def delete_direct_detail(store, name=DETAIL):
+def delete_direct_detail(store, name=DETAIL, module=None):
 	"""Play a direct ``Timesheet Detail`` deletion the way Frappe orders it.
 
-	``on_trash`` runs while the row still exists, the row is removed, then
-	``after_delete`` runs; an exception rolls the deletion back, so a sheet the
-	hooks refuse to settle keeps the row that was about to leave.
+	``on_trash`` runs while the row still exists — it refuses a declared row and
+	opens the transaction the deletion needs — then the row is removed, then
+	``after_delete`` settles the parent and closes that transaction. No external
+	savepoint: a settlement the hook refuses has to restore the deleted row by
+	itself, or the probe sees the row missing.
 	"""
 
-	line_status = store.line_status
+	line_status = module or store.line_status
 	doc = _direct_detail_doc(store, name)
-	store.db.savepoint(DIRECT_DELETE_SAVEPOINT)
-	try:
-		line_status.settle_direct_detail_change(doc, "on_trash")
-		store.tables["Timesheet Detail"].pop(name, None)
-		line_status.settle_direct_detail_change(doc, "after_delete")
-	except Exception:
-		store.db.rollback(save_point=DIRECT_DELETE_SAVEPOINT)
-		raise
-	else:
-		store.db.release_savepoint(DIRECT_DELETE_SAVEPOINT)
+	line_status.settle_direct_detail_change(doc, "on_trash")
+	store.tables["Timesheet Detail"].pop(name, None)
+	line_status.settle_direct_detail_change(doc, "after_delete")
 	return doc
 
 

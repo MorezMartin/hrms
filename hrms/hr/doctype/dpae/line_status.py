@@ -57,12 +57,20 @@ declaration, and no automatic declaration-status change.
 
 A row saved on its own follows the same division of labour the declaration
 already obeys: the *refusal* happens in ``validate``, where nothing is stored
-yet, and the *invalidation* of the parent waits for ``after_insert`` or
-``after_delete``, inside a savepoint. A refused save therefore never announces a
-change it did not make, and a refused parent write never leaves a half-rewritten
-aggregate behind. Only a real change settles anything: the hook compares the row
-with the one the database holds (:func:`detail_change_state`), so an unchanged
-re-save or a technical-column rewrite is accepted and writes nothing.
+yet, and the *invalidation* of the parent waits for the event that follows the
+write — ``after_insert`` for a fresh row, ``on_update`` for an existing one,
+``after_delete`` for a deletion. A refused save therefore never announces a
+change it did not make. Only a real change settles anything: the hook compares
+the row with the one the database holds (:func:`detail_change_state`), so an
+unchanged re-save or a technical-column rewrite is accepted and writes nothing.
+
+The transaction is what makes the cycle atomic, and it has to span both halves:
+:func:`begin_detail_transaction` opens it in ``validate`` (or ``on_trash``,
+before the deletion), *before* the first write of the row, and
+:func:`close_detail_transaction` ends it in the post-write event — released when
+the cycle succeeded, rolled back when the settlement is refused. Opening it once
+the row is stored would be a false safety: a savepoint cannot undo a row that is
+already written, so a refused parent write would leave the edited line behind.
 
 The field itself is installed by the ordinary HRMS path — it is returned by
 :func:`hrms.setup.get_custom_fields` and the ``v16_0`` patches of the same names
@@ -145,25 +153,37 @@ TECHNICAL_DETAIL_FIELDS = frozenset(
 	}
 )
 
-#: The savepoint a row saved on its own takes around the parent invalidation it
-#: triggers. The invalidation runs after the row is stored, so a refused write —
-#: roles or ``write`` permission — rolls the settlement back instead of leaving
-#: the sheet half-rewritten; the exception then takes the row with it.
-DIRECT_DETAIL_SAVEPOINT = "dpae_direct_detail_settlement"
+#: The savepoint one direct ``Timesheet Detail`` write takes around its whole
+#: cycle. It opens in the hook that runs **before** the row is written —
+#: ``validate`` for a save, ``on_trash`` for a deletion — and closes in the hook
+#: that follows the write (``after_insert``, ``on_update``, ``after_delete``).
+#: Opening it any later would be useless: a savepoint cannot undo a row that was
+#: already stored, so a settlement the post-write hook refuses has to roll back a
+#: transaction that dates from before the row moved. Rolling it back restores the
+#: row *and* the sheet together; releasing it commits both.
+DIRECT_DETAIL_SAVEPOINT = "dpae_direct_detail_transaction"
 
-#: The three answers :func:`detail_change_state` gives about a row saved on its
-#: own: a fresh row, a real business change, or a save that moved nothing the
-#: work is made of.
+#: The four answers the direct hooks take about a row saved on its own: a fresh
+#: row, a real business change, a save that moved nothing the work is made of,
+#: and a deletion.
 DETAIL_ADDED = "added"
 DETAIL_CHANGED = "changed"
 DETAIL_UNCHANGED = "unchanged"
+DETAIL_REMOVED = "removed"
 
-#: Where ``validate`` leaves the answer it computed, for the ``after_insert``
-#: hook that runs once the row is stored. ``flags`` is an in-memory attribute no
-#: column stores, so the memo cannot be persisted, sent by a client or read as a
-#: business value; the post-write hook compares nothing again — it could not, the
-#: row already carries the change — it reads this.
+#: Where ``validate`` leaves the answer it computed, for the hook that runs once
+#: the row is stored. ``flags`` is an in-memory attribute no column stores, so
+#: the memo cannot be persisted, sent by a client or read as a business value;
+#: the post-write hook compares nothing again — it could not, the row already
+#: carries the change — it reads this. A row written through its parent receives
+#: none of these hooks, so no memo: the post-write hook settles nothing it was
+#: not told about.
 DETAIL_CHANGE_FLAG = "dpae_detail_change_state"
+
+#: Where a document remembers that :data:`DIRECT_DETAIL_SAVEPOINT` is open for
+#: its cycle, so the post-write hook closes the transaction the pre-write hook
+#: opened instead of taking a second one over the same name.
+DETAIL_SAVEPOINT_FLAG = "dpae_detail_transaction_open"
 
 
 def timesheet_detail_field() -> dict:
@@ -679,6 +699,53 @@ def _remembered_change_state(doc) -> str | None:
 	return flags.get(DETAIL_CHANGE_FLAG)
 
 
+def begin_detail_transaction(doc) -> bool:
+	"""Open the transaction one direct row write needs, before its first write.
+
+	The savepoint must cover the row itself. A settlement the post-write hook
+	refuses has to take the row back with it, and a savepoint opened once the row
+	is stored can no longer undo that row — the probe that skips this step leaves
+	the edited hours in the table after the rollback. Frappe runs ``validate``
+	before it writes anything, and ``on_trash`` before it deletes, so those are
+	the two places this opens; :func:`close_detail_transaction` ends it in the
+	event that follows the write.
+
+	One row, one cycle: the flag kept on the non-persisted ``flags`` mapping says
+	the transaction is already open, so a hook that runs twice in one save reuses
+	it instead of nesting a second savepoint over the same name. A document with
+	no ``flags`` — a plain mapping handed straight to a hook — takes no
+	transaction at all: Frappe always provides one, and opening a savepoint
+	nothing could then close would leak it. Returns whether this call opened it.
+	"""
+
+	flags = _detail_flags(doc)
+	if flags is None or flags.get(DETAIL_SAVEPOINT_FLAG):
+		return False
+	frappe.db.savepoint(DIRECT_DETAIL_SAVEPOINT)
+	flags[DETAIL_SAVEPOINT_FLAG] = True
+	return True
+
+
+def close_detail_transaction(doc, *, failed: bool) -> bool:
+	"""End the transaction :func:`begin_detail_transaction` opened for ``doc``.
+
+	``failed`` rolls it back — the row that was written and the sheet it settled
+	both return to what they held before the cycle began — and a success releases
+	it, committing both. Returns whether there was a transaction to close, so a
+	caller may tell a full cycle from a hook invoked on its own.
+	"""
+
+	flags = _detail_flags(doc)
+	if flags is None or not flags.get(DETAIL_SAVEPOINT_FLAG):
+		return False
+	flags[DETAIL_SAVEPOINT_FLAG] = False
+	if failed:
+		frappe.db.rollback(save_point=DIRECT_DETAIL_SAVEPOINT)
+	else:
+		frappe.db.release_savepoint(DIRECT_DETAIL_SAVEPOINT)
+	return True
+
+
 def settle_direct_detail_change(doc, method=None) -> str | None:
 	"""Settle a ``Timesheet Detail`` row saved on its own, event by event.
 
@@ -692,25 +759,33 @@ def settle_direct_detail_change(doc, method=None) -> str | None:
 	  ``Déclaré`` declaration covers. An unchanged re-save, and a save that only
 	  moves technical columns or the derived ``status``, are accepted and write
 	  nothing. ``validate`` never writes the parent: the row is not stored yet,
-	  so a write there would announce a change that a refused save never made.
-	* ``after_insert`` and ``after_delete`` run once the row is stored or gone.
-	  The parent is invalidated there, inside :data:`DIRECT_DETAIL_SAVEPOINT`, so
-	  a refused write leaves the sheet exactly as it was and the exception takes
-	  the row back with it.
+	  so a write there would announce a change that a refused save never made. It
+	  does open the transaction, though, before the row exists — that is the only
+	  way a later refusal can take the row back.
+	* ``after_insert``, ``on_update`` and ``after_delete`` run once the row is
+	  stored, updated or gone. The parent is invalidated there, through
+	  :func:`settle_stored_detail`, inside the transaction ``validate`` opened.
 	* ``on_trash`` refuses the deletion of a row a ``Déclaré`` declaration covers,
-	  while the row still exists to be read, and writes nothing.
+	  while the row still exists to be read, and writes nothing. It opens the
+	  same transaction the deletion will need.
 
 	An event this hook does not know settles nothing.
 	"""
 
 	if method == "on_trash":
 		refuse_declared_detail_delete(doc)
+		_remember_change_state(doc, DETAIL_REMOVED)
+		begin_detail_transaction(doc)
 		return None
-	if method in ("after_insert", "after_delete"):
+	if method in ("after_insert", "on_update", "after_delete"):
 		return settle_stored_detail(doc)
 	if method in (None, "validate"):
-		refuse_declared_detail_edit(doc)
-		return None
+		state = refuse_declared_detail_edit(doc)
+		if state != DETAIL_UNCHANGED:
+			# Nothing of the work moved on an unchanged re-save, so there is
+			# nothing a refusal could leave half-done: no transaction is taken.
+			begin_detail_transaction(doc)
+		return state
 	return None
 
 
@@ -767,36 +842,43 @@ def refuse_declared_detail_delete(doc) -> str | None:
 
 
 def settle_stored_detail(doc) -> str | None:
-	"""Invalidate the parent of a row that is now stored, or now gone.
+	"""Invalidate the parent of a row that is now stored, updated, or gone.
 
-	``after_insert`` and ``after_delete`` only: the parent is rewritten once the
-	row really moved, never ahead of the write it describes. A save
-	``validate`` already answered ``unchanged`` settles nothing — the row carries
-	the same work it did, so no claim of the sheet became false — and neither does
-	a row that names no sheet. The transition is an aggregate write, so it is
-	gated like the others (:func:`downgrade_timesheet_status`) and taken inside
-	:data:`DIRECT_DETAIL_SAVEPOINT`: a refused write rolls the settlement back
-	and raises, so the sheet keeps the status it had and no half-rewritten
-	aggregate survives the failure. Returns the resulting parent status,
+	``after_insert``, ``on_update`` and ``after_delete`` only: the parent is
+	rewritten once the row really moved, never ahead of the write it describes.
+	A save ``validate`` already answered ``unchanged`` settles nothing — the row
+	carries the same work it did, so no claim of the sheet became false — and
+	neither does a row no pre-write hook of ours prepared: a row written through
+	its parent has a hook of its own, and a memo left by nobody is not a change.
+
+	The parent write is an aggregate transition, so it is gated like the others
+	(:func:`downgrade_timesheet_status`). It runs inside the transaction
+	:func:`begin_detail_transaction` opened *before* the row was written, and
+	closes it: a refusal rolls that transaction back — the row and the sheet
+	return together to the state they held before the cycle — while a settlement
+	that reached its end releases it. Returns the resulting parent status,
 	``None`` when there was nothing to settle.
 	"""
 
-	if _remembered_change_state(doc) == DETAIL_UNCHANGED:
+	state = _remembered_change_state(doc)
+	if state not in (DETAIL_ADDED, DETAIL_CHANGED, DETAIL_REMOVED):
+		# Nothing of the work moved, or the cycle was not ours to settle: the
+		# sheet still says what a client was sent, and no transaction was opened.
+		close_detail_transaction(doc, failed=False)
 		return None
 
 	parent = doc.get("parent") if hasattr(doc, "get") else None
 	if not parent:
+		close_detail_transaction(doc, failed=False)
 		return None
 
-	frappe.db.savepoint(DIRECT_DETAIL_SAVEPOINT)
 	try:
 		status = downgrade_timesheet_status(parent)
 	except Exception:
-		frappe.db.rollback(save_point=DIRECT_DETAIL_SAVEPOINT)
+		close_detail_transaction(doc, failed=True)
 		raise
-	else:
-		frappe.db.release_savepoint(DIRECT_DETAIL_SAVEPOINT)
-		return status
+	close_detail_transaction(doc, failed=False)
+	return status
 
 
 def downgrade_timesheet_status(timesheet) -> str | None:

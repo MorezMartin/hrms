@@ -63,11 +63,16 @@ withdrawal, ``LineChangeInvalidationTest`` the invalidation a business change
 forces — and the nothing an unchanged re-save forces — and
 ``DeclaredLineEditRefusedTest`` / ``DirectDetailHookTest`` the refusal of a line
 a ``Déclaré`` declaration already covers, through the sheet hook as well as
-through the ``Timesheet Detail`` doc_events. ``SentCycleRedControlTest`` executes
-the ``line_status`` and ``dpae`` modules of ``dd535db`` under the same double and
-shows none of it existed there: no field, no memo, a withdrawal answering
-``Draft`` over a sheet that was ``Sent``, and a business change accepted on a
-sheet claiming ``Sent``.
+through the ``Timesheet Detail`` doc_events. ``DirectDetailSettlementTest`` then
+plays the whole cycle with no savepoint of its own: the transaction must date
+from before the row is written, so a refused settlement restores the row *and*
+the sheet, on an insert, an update and a deletion alike. ``SentCycleRedControlTest``
+executes the ``line_status`` and ``dpae`` modules of ``dd535db`` under the same
+double and shows none of it existed there: no field, no memo, a withdrawal
+answering ``Draft`` over a sheet that was ``Sent``, and a business change accepted
+on a sheet claiming ``Sent``. ``DirectTransactionRedControlTest`` reads the same
+way at ``a2a7786``: no ``on_update`` on the row, and a savepoint taken once the
+row was stored, which left the refused insert in the table.
 """
 
 from __future__ import annotations
@@ -120,6 +125,9 @@ PRE_SENT_COMMIT = "dd535dbed70437129fcc03d05d194cdb99f04123"
 #: The commit of this package before the direct hook was fixed: it refused an
 #: unchanged re-save of a declared line and rewrote the parent from ``validate``.
 PRE_DIRECT_FIX_COMMIT = "7d1539f43a953d6ef393f1fe8c8360b7f77dbc0f"
+#: The commit of this package before the direct transaction: it registered no
+#: ``on_update`` on the row and opened its savepoint once the row was written.
+PRE_TRANSACTION_COMMIT = "a2a778630d56a1bdce5f5080c72ddd1b9d73734f"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -2524,7 +2532,7 @@ class DirectDetailHookTest(SentCycleTestCase):
 	def test_the_hooks_are_registered_on_the_detail_doctype(self):
 		source = source_of(HOOKS_PATH)
 		block = source.split('"Timesheet Detail": {', 1)[1].split("},", 1)[0]
-		for event in ("validate", "after_insert", "after_delete", "on_trash"):
+		for event in ("validate", "after_insert", "on_update", "after_delete", "on_trash"):
 			with self.subTest(event=event):
 				self.assertIn(event, block)
 		self.assertIn("line_status.settle_direct_detail_change", block)
@@ -2624,6 +2632,70 @@ class DirectDetailHookTest(SentCycleTestCase):
 
 		self.assertEqual(self.sheet()["status"], "Sent")
 		self.assertEqual(self.sheet()["pre_declared_status"], "Sent")
+
+	def direct_doc(self, detail=harness.DETAIL, **changes):
+		"""The document Frappe hands the row hooks: stored values plus the edit."""
+
+		return harness._direct_detail_doc(self.store, detail, changes)
+
+	def test_validate_opens_the_transaction_before_the_row_is_written(self):
+		"""The savepoint dates from before the write, so it can undo the row.
+
+		Opened after the store it would be a false safety: a rollback could not
+		reach a row that was already written, and the probe against ``a2a7786``
+		leaves the edited hours behind for exactly that reason.
+		"""
+
+		self.sheet()["status"] = "Sent"
+		row = self.direct_doc(hours=9.5)
+
+		self.line_status.settle_direct_detail_change(row, "validate")
+
+		self.assertIn(self.line_status.DIRECT_DETAIL_SAVEPOINT, self.store.savepoints)
+		self.assertEqual(self.line()["hours"], 2.0)
+		self.assertEqual(self.sheet()["status"], "Sent")
+
+	def test_an_unchanged_resave_takes_no_transaction(self):
+		"""Accepted without writing: there is nothing a refusal could leave."""
+
+		row = self.direct_doc()
+
+		self.line_status.settle_direct_detail_change(row, "validate")
+
+		self.assertEqual(self.store.savepoints, {})
+		self.assertEqual(self.line()["hours"], 2.0)
+
+	def test_a_technical_change_alone_takes_no_transaction(self):
+		row = self.direct_doc(modified="2026-12-25 22:30:00", idx=4)
+
+		self.line_status.settle_direct_detail_change(row, "validate")
+
+		self.assertEqual(self.store.savepoints, {})
+
+	def test_on_update_of_a_stored_row_invalidates_the_parent(self):
+		"""The third probe: a plain update is an ``on_update``, and it settles."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		row = self.direct_doc(hours=9.5)
+
+		self.line_status.settle_direct_detail_change(row, "validate")
+		self.store.tables["Timesheet Detail"][harness.DETAIL]["hours"] = 9.5
+		self.assertEqual(self.line_status.settle_direct_detail_change(row, "on_update"), "Draft")
+
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertIsNone(self.sheet()["pre_declared_status"])
+		self.assertEqual(self.store.savepoints, {})
+
+	def test_the_deletion_opens_its_transaction_before_the_row_leaves(self):
+		self.sheet()["status"] = "Sent"
+		row = self.direct_doc()
+
+		self.line_status.settle_direct_detail_change(row, "on_trash")
+
+		self.assertIn(self.line_status.DIRECT_DETAIL_SAVEPOINT, self.store.savepoints)
+		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
+		self.assertEqual(self.sheet()["status"], "Sent")
 
 	def test_the_refusal_answers_the_change_state(self):
 		"""The answer is the comparison's, so a caller does not compare twice."""
@@ -2736,19 +2808,20 @@ class DirectDetailSettlementTest(SentCycleTestCase):
 			self.line_status.DIRECT_DETAIL_SAVEPOINT, self.store.released_savepoints
 		)
 
-	def test_a_half_written_settlement_is_rolled_back(self):
-		"""Sensitivity: the savepoint restores a parent written before the failure.
+	def test_a_half_written_settlement_restores_row_and_sheet_together(self):
+		"""The no-net probe: nothing but the controller's own transaction here.
 
-		The settlement is one write of two columns; a failure between them would
-		leave a sheet claiming ``Draft`` with its memo still set. The savepoint is
-		what makes that impossible, and this probe writes the status first, then
-		raises, outside any outer transaction.
+		No harness savepoint surrounds this save — ``save_direct_detail`` is
+		deliberately bare — so a rollback that could not reach the row would leave
+		the edited hours in the table. The settlement writes the sheet and then
+		raises, the worst a failure can do: the row *and* the sheet must come back.
 		"""
 
 		frappe_db = sys.modules["frappe"].db
 		self.sheet()["status"] = "Sent"
 		self.sheet()["pre_declared_status"] = "Sent"
 		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
 		original = self.line_status.downgrade_timesheet_status
 
 		def exploding(timesheet):
@@ -2765,8 +2838,10 @@ class DirectDetailSettlementTest(SentCycleTestCase):
 		)
 
 		with self.assertRaises(harness.PermissionError):
-			self.line_status.settle_stored_detail(self.row(harness.DETAIL))
+			harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
 
+		self.assertEqual(self.line(), before_line)
+		self.assertEqual(self.line()["hours"], 2.0)
 		self.assertEqual(self.sheet(), before_sheet)
 		self.assertEqual(self.store.savepoints, {})
 
@@ -2814,6 +2889,62 @@ class DirectDetailSettlementTest(SentCycleTestCase):
 		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
 		self.assertEqual(self.line(), before_line)
 		self.assertEqual(self.sheet(), before_sheet)
+
+	def test_a_failed_deletion_restores_the_deleted_row_and_the_sheet(self):
+		"""No net here either: the deletion transaction brings the row back.
+
+		The settlement writes the sheet and then raises. A savepoint opened once
+		the row was gone could not undo the deletion, so the row would stay
+		missing with the sheet rewritten; the transaction opened by ``on_trash``
+		restores both.
+		"""
+
+		frappe_db = sys.modules["frappe"].db
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		before_sheet = dict(self.sheet())
+		before_line = dict(self.line())
+		original = self.line_status.downgrade_timesheet_status
+
+		def exploding(timesheet):
+			frappe_db.set_value(
+				"Timesheet",
+				timesheet,
+				{"status": "Draft", "pre_declared_status": None},
+			)
+			raise harness.PermissionError("no write permission on Timesheet")
+
+		self.line_status.downgrade_timesheet_status = exploding
+		self.addCleanup(
+			setattr, self.line_status, "downgrade_timesheet_status", original
+		)
+
+		with self.assertRaises(harness.PermissionError):
+			harness.delete_direct_detail(self.store, harness.DETAIL)
+
+		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
+		self.assertEqual(self.line(), before_line)
+		self.assertEqual(self.sheet(), before_sheet)
+		self.assertEqual(self.store.savepoints, {})
+
+	def test_the_harness_replays_the_update_event_on_a_stored_row(self):
+		"""A stored line is updated, so the event Frappe fires is ``on_update``."""
+
+		events = []
+		original = self.line_status.settle_direct_detail_change
+
+		def recording(doc, method=None):
+			events.append(method)
+			return original(doc, method)
+
+		self.line_status.settle_direct_detail_change = recording
+		self.addCleanup(
+			setattr, self.line_status, "settle_direct_detail_change", original
+		)
+
+		harness.save_direct_detail(self.store, harness.DETAIL, hours=9.5)
+
+		self.assertEqual(events, ["validate", "on_update"])
 
 	def test_the_settlement_needs_the_aggregate_roles(self):
 		self.sheet()["status"] = "Sent"
@@ -2911,6 +3042,84 @@ class DirectHookRedControlTest(SentCycleTestCase):
 
 		self.assertEqual(self.sheet()["status"], "Draft")
 		self.assertIn(harness.DETAIL, self.store.tables["Timesheet Detail"])
+
+
+class DirectTransactionRedControlTest(SentCycleTestCase):
+	"""The direct transaction is new: at ``a2a7786`` the cycle was not covered.
+
+	That commit registered no ``on_update`` on ``Timesheet Detail``, so a plain
+	update of a stored line invalidated nothing, and it opened its savepoint inside
+	the post-write hook, so a refused settlement could not undo the row it had
+	already written. Its module — and its ``hooks.py`` — are read from the commit
+	itself and played through the same bare harness, so this is the shipped
+	behaviour and not a re-reading of the sources.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.base_line_status = load_source_module(
+			"line_status_pre_transaction_under_test",
+			source_at_commit(PRE_TRANSACTION_COMMIT, "hrms/hr/doctype/dpae/line_status.py"),
+			LINE_STATUS_PATH,
+		)
+		cls.base_hooks = source_at_commit(PRE_TRANSACTION_COMMIT, "hrms/hooks.py")
+
+	def test_the_base_registered_no_on_update_on_the_row(self):
+		base_block = self.base_hooks.split('"Timesheet Detail": {', 1)[1].split("},", 1)[0]
+		self.assertNotIn("on_update", base_block)
+		self.assertIn("after_insert", base_block)
+
+		current_block = source_of(HOOKS_PATH).split('"Timesheet Detail": {', 1)[1].split(
+			"},", 1
+		)[0]
+		self.assertIn("on_update", current_block)
+
+	def test_the_base_ignored_an_on_update_of_a_stored_line(self):
+		"""A plain update fires ``on_update``: nothing invalidated the sheet there."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		doc = harness._direct_detail_doc(self.store, harness.DETAIL, {"hours": 9.5})
+
+		self.base_line_status.settle_direct_detail_change(doc, "validate")
+		self.store.tables["Timesheet Detail"][harness.DETAIL]["hours"] = 9.5
+
+		self.assertIsNone(self.base_line_status.settle_direct_detail_change(doc, "on_update"))
+		self.assertEqual(self.sheet()["status"], "Sent")
+
+	def insert_row(self, module):
+		"""Insert a fresh line on a ``Sent`` sheet whose write is then refused."""
+
+		self.sheet()["status"] = "Sent"
+		self.sheet()["pre_declared_status"] = "Sent"
+		self.refuse_timesheet_write()
+		with self.assertRaises(harness.PermissionError):
+			harness.save_direct_detail(
+				self.store,
+				THIRD_DETAIL,
+				module=module,
+				event="after_insert",
+				parent=harness.TIMESHEET,
+				parenttype="Timesheet",
+				parentfield="time_logs",
+				sales_order=harness.SALES_ORDER,
+				hours=3.0,
+			)
+
+	def test_the_base_left_the_inserted_row_behind(self):
+		"""Its savepoint was taken once the row existed, so the rollback missed it."""
+
+		self.insert_row(self.base_line_status)
+
+		self.assertIn(THIRD_DETAIL, self.store.tables["Timesheet Detail"])
+		self.assertEqual(self.sheet()["status"], "Sent")
+
+	def test_the_corrected_cycle_inserts_no_row_at_all(self):
+		"""The savepoint dates from ``validate``: the refused settlement takes it back."""
+
+		self.insert_row(self.line_status)
+
+		self.assertNotIn(THIRD_DETAIL, self.store.tables["Timesheet Detail"])
 
 
 class SentCycleRedControlTest(SentCycleTestCase):
