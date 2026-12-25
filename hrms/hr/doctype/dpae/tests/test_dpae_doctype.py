@@ -273,10 +273,52 @@ class DpaeValidationTest(DpaeTestCase):
 		self.assertIn("sales_order", str(raised.exception))
 
 	def test_wrong_sales_order_is_refused(self):
-		doc = harness.complete_declaration(self.store, status="Validé", sales_order=harness.OTHER_SALES_ORDER)
+		self.assert_sales_order_refused(sales_order=harness.OTHER_SALES_ORDER)
+
+	def assert_sales_order_refused(self, **overrides):
+		"""The line carries ``SALES_ORDER``; ``overrides`` break the link."""
+
+		doc = harness.complete_declaration(self.store, status="Validé", **overrides)
+		self.assertEqual(
+			self.store.db.get_value("Timesheet Detail", harness.DETAIL, "sales_order"), harness.SALES_ORDER
+		)
 		with self.assertRaises(harness.ValidationError) as raised:
 			doc.validate()
+		message = str(raised.exception)
+		self.assertIn("Champ « sales_order »", message)
+		self.assertIn(harness.SALES_ORDER, message)
+		return message
+
+	def test_emptied_sales_order_is_refused(self):
+		self.assert_sales_order_refused(sales_order=None)
+
+	def test_blank_sales_order_is_refused(self):
+		self.assert_sales_order_refused(sales_order="")
+
+	def test_emptied_sales_order_is_refused_on_a_draft(self):
+		# The incomplete-draft tolerance covers what HR has not entered yet, not a
+		# link that contradicts the declared line: emptying it is refused even on
+		# a « Brouillon ».
+		draft = self.controller.create_from_timesheet_detail(harness.DETAIL)
+		self.assertEqual(draft.status, "Brouillon")
+		draft.sales_order = None
+		with self.assertRaises(harness.ValidationError) as raised:
+			draft.validate()
 		self.assertIn("sales_order", str(raised.exception))
+
+	def test_emptied_sales_order_cannot_be_saved(self):
+		draft = self.controller.create_from_timesheet_detail(harness.DETAIL)
+		draft.sales_order = ""
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.store.insert(draft)
+		self.assertIn("sales_order", str(raised.exception))
+		self.assertEqual(len(self.store.tables[harness.DPAE_DOCTYPE]), 1)
+
+	def test_a_line_without_order_keeps_the_declaration_empty(self):
+		doc = self.controller.create_from_timesheet_detail(harness.OTHER_DETAIL)
+		self.assertIn(doc.sales_order, (None, ""))
+		doc.validate()
+		self.assertIsNone(self.store.db.get_value("Timesheet Detail", harness.OTHER_DETAIL, "sales_order"))
 
 	def test_duplicate_is_refused_on_save(self):
 		first = harness.complete_declaration(self.store, status="Validé")

@@ -139,6 +139,17 @@ class TestDPAE(HRMSTestSuite):
 		with self.assertRaises(frappe.ValidationError):
 			doc.save()
 
+	def test_an_emptied_sales_order_is_refused(self):
+		doc = self.complete()
+
+		if not doc.sales_order:
+			self.skipTest("the timesheet line of this site carries no sales order")
+
+		doc.sales_order = None
+		with self.assertRaises(frappe.ValidationError) as raised:
+			doc.save()
+		self.assertIn("sales_order", str(raised.exception))
+
 	def test_the_test_flow_is_rendered_in_test_mode(self):
 		doc = self.complete()
 

@@ -203,12 +203,15 @@ class DPAE(Document):
 				),
 			)
 
-		if self.sales_order:
-			if not detail.sales_order:
+		# The order is coherent in both directions, whatever the status is: a
+		# declaration that empties or substitutes the order carried by its line
+		# describes a link that cannot be verified.
+		if detail.sales_order:
+			if not self.sales_order:
 				_throw(
 					"sales_order",
-					_("la ligne {0} ne porte aucune commande : la commande {1} n'est pas vérifiable").format(
-						self.timesheet_detail, self.sales_order
+					_("la ligne {0} porte la commande {1} : la déclarer vide est refusé").format(
+						self.timesheet_detail, detail.sales_order
 					),
 				)
 			if detail.sales_order != self.sales_order:
@@ -218,6 +221,13 @@ class DPAE(Document):
 						self.timesheet_detail, detail.sales_order, self.sales_order
 					),
 				)
+		elif self.sales_order:
+			_throw(
+				"sales_order",
+				_("la ligne {0} ne porte aucune commande : la commande {1} n'est pas vérifiable").format(
+					self.timesheet_detail, self.sales_order
+				),
+			)
 
 		timesheet = frappe.db.get_value("Timesheet", self.timesheet, ["employee", "company"], as_dict=True)
 		if not timesheet:
