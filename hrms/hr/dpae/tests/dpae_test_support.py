@@ -2,22 +2,30 @@
 
 """Offline support for the DPAE test suite.
 
-Two jobs:
+Three jobs:
 
 * load ``hrms/hr/dpae`` by path, without importing the ``hrms`` package (whose
   ``__init__`` requires Frappe) — this is what proves the socle has no Frappe
   dependency;
 * provide a real HTTP server bound to ``127.0.0.1`` so the transport tests use an
-  actual socket, real headers and real gzip bytes instead of a tolerant mock.
+  actual socket, real headers and real gzip bytes instead of a tolerant mock;
+* build the two fictive fixtures: the official ``FR_DUE_Upload`` example of the
+  guide NAT/5492 (fixed 2015 dates, replayed with an explicit reference date)
+  and the same declaration moved into the current hire window.
 
 Every value below is fictive. The SIRET, NIR and address values are the ones of
 the public ``FR_DUE_Upload`` example of the guide NAT/5492, and the password and
 token are obvious placeholders — no real credential, no real employee data.
+
+``DPAE_PACKAGE_DIR`` replays the suite against another copy of the package; it is
+used only to prove that the red controls fail on the previous implementation.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import datetime
 import importlib.util
 import os
 import socket
@@ -26,14 +34,25 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-PACKAGE_DIR = os.path.dirname(TESTS_DIR)
+PACKAGE_DIR = os.environ.get("DPAE_PACKAGE_DIR") or os.path.dirname(TESTS_DIR)
+PACKAGE_DIR = os.path.abspath(PACKAGE_DIR)
 PACKAGE_NAME = "dpae_under_test"
+
+#: True when the suite is replayed against another implementation (red controls).
+REPLAY_MODE = bool(os.environ.get("DPAE_PACKAGE_DIR"))
 
 FAKE_TOKEN = "jeton-fictif-loopback"
 FAKE_PASSWORD = "mot-de-passe-fictif-loopback"
 
 #: Path of the authentication resource, which is a full URL (not a base + path).
 AUTH_PATH = "/authentifier_dpae"
+
+#: The official example is filed on 2015-07-10 for a hire on 2015-07-17, i.e.
+#: inside the documented registration window. Tests reuse this reference date so
+#: the window is replayed deterministically instead of depending on ``today``.
+OFFICIAL_REFERENCE = datetime.date(2015, 7, 10)
+OFFICIAL_START_DATE = "2015-07-17"
+OFFICIAL_END_DATE = "2015-09-15"
 
 _loaded_module = None
 
@@ -57,45 +76,135 @@ def load_package():
 	return module
 
 
+def _construct(cls, **values):
+	"""Instantiate ``cls``, dropping fields the loaded implementation lacks.
+
+	Only when ``DPAE_PACKAGE_DIR`` replays the suite against another copy of the
+	package: the red controls must fail on behaviour, not crash on a missing
+	field. A normal run is strict and raises on an unknown field.
+	"""
+
+	if not REPLAY_MODE:
+		return cls(**values)
+	allowed = {field.name for field in dataclasses.fields(cls)}
+	return cls(**{name: value for name, value in values.items() if name in allowed})
+
+
 # --- fictive fixtures --------------------------------------------------------
 
+#: Values of the public example, reused verbatim. ``contract_type`` is the
+#: NAT/5491 control (1 CDI) and ``nature_code`` the label shown by the example.
+EMPLOYER_VALUES = {
+	"siret": "99999999999999",
+	"ape_code": "8110Z",
+	"urssaf_code": "257",
+	"street_designation": "44 rue DES TEST",
+	"town": "CAEN",
+	"postal_code": "14000",
+	"phone_number": "0000000000",
+}
 
-def fictional_dues():
-	"""A complete declaration built from the public example values."""
+EMPLOYEE_VALUES = {
+	"surname": "TEST",
+	"christian_name": "Alain",
+	"sex_code": "1",
+	"nir": "1000000000000",
+	"nir_key": "99",
+	"birth_date": "1970-01-01",
+	"birth_town": "PARIS",
+	"birth_department_code": "75",
+}
+
+CONTRACT_VALUES = {
+	"start_date": OFFICIAL_START_DATE,
+	"start_time": "12:30:00",
+	"contract_type": "1",
+	"nature_code": "CDI",
+	"health_service_code": "387",
+	"end_date": OFFICIAL_END_DATE,
+}
+
+
+def official_example_dues():
+	"""The official ``FR_DUE_Upload`` example: hire on 2015-07-17."""
 
 	dpae = load_package()
 	return dpae.DpaeDues(
-		employer=dpae.Employer(
-			siret="99999999999999",
-			ape_code="8110Z",
-			urssaf_code="257",
-			street_designation="44 rue DES TEST",
-			town="CAEN",
-			postal_code="14000",
-			phone_number="0000000000",
-		),
+		employer=_construct(dpae.Employer, **EMPLOYER_VALUES),
 		employee_groups=[
 			dpae.EmployeeGroup(
-				employee=dpae.Employee(
-					surname="TEST",
-					christian_name="Alain",
-					sex_code="1",
-					nir="1000000000000",
-					nir_key="99",
-					birth_date="1970-01-01",
-					birth_town="PARIS",
-					birth_department_code="75",
-				),
-				contract=dpae.Contract(
-					start_date="2015-07-17",
-					start_time="12:30:00",
-					nature_code="CDI",
-					health_service_code="387",
-					end_date="2015-09-15",
-				),
+				employee=_construct(dpae.Employee, **EMPLOYEE_VALUES),
+				contract=_construct(dpae.Contract, **CONTRACT_VALUES),
 			)
 		],
 	)
+
+
+def fictional_dues(declared_on: datetime.date | None = None):
+	"""The same declaration, moved into the hire window of ``declared_on``.
+
+	Used by the tests that exercise the default reference date (``today``)
+	instead of replaying the 2015 example.
+	"""
+
+	reference = declared_on or datetime.date.today()
+	contract = dict(CONTRACT_VALUES)
+	contract["start_date"] = (reference + datetime.timedelta(days=1)).isoformat()
+	contract["end_date"] = (reference + datetime.timedelta(days=30)).isoformat()
+
+	dpae = load_package()
+	return dpae.DpaeDues(
+		employer=_construct(dpae.Employer, **EMPLOYER_VALUES),
+		employee_groups=[
+			dpae.EmployeeGroup(
+				employee=_construct(dpae.Employee, **EMPLOYEE_VALUES),
+				contract=_construct(dpae.Contract, **contract),
+			)
+		],
+	)
+
+
+def _accepts_kwarg(function, name: str) -> bool:
+	"""Whether ``function`` accepts the keyword ``name``."""
+
+	import inspect
+
+	try:
+		parameters = inspect.signature(function).parameters
+	except (TypeError, ValueError):
+		return False
+	if name in parameters:
+		return True
+	return any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values())
+
+
+def _replay_kwargs(function, kwargs: dict) -> dict:
+	"""Drop keywords the replayed implementation does not accept.
+
+	Only active in ``REPLAY_MODE``: a normal run must fail loudly on a misspelt
+	keyword instead of silently ignoring it.
+	"""
+
+	if not REPLAY_MODE:
+		return kwargs
+	return {name: value for name, value in kwargs.items() if _accepts_kwarg(function, name)}
+
+
+def build_flow(dues=None, **kwargs):
+	"""Render a flow, replaying the official reference date by default."""
+
+	dpae = load_package()
+	kwargs.setdefault("declared_on", OFFICIAL_REFERENCE)
+	payload = dues if dues is not None else official_example_dues()
+	return dpae.build_dpae_xml(payload, **_replay_kwargs(dpae.build_dpae_xml, kwargs))
+
+
+def issues_of(dues, **kwargs):
+	"""Validate a declaration, replaying the official reference date by default."""
+
+	dpae = load_package()
+	kwargs.setdefault("declared_on", OFFICIAL_REFERENCE)
+	return dpae.validate_dues(dues, **_replay_kwargs(dpae.validate_dues, kwargs))
 
 
 def fictional_config(base_url: str, **overrides):
@@ -115,7 +224,7 @@ def fictional_config(base_url: str, **overrides):
 		"timeout": 10.0,
 	}
 	values.update(overrides)
-	return dpae.DpaeConfig(**values)
+	return _construct(dpae.DpaeConfig, **values)
 
 
 # --- loopback HTTP server ----------------------------------------------------
@@ -162,6 +271,10 @@ class LoopbackServer:
 	@property
 	def base_url(self) -> str:
 		return f"http://127.0.0.1:{self.port}"
+
+	@property
+	def last_request(self) -> dict:
+		return self.requests[-1]
 
 	def queue(self, status: int = 200, body: bytes = b"", headers: dict | None = None) -> None:
 		self._responses.append((status, headers or {}, body))

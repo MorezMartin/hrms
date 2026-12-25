@@ -1,7 +1,7 @@
 # dpae — socle DPAE (XML + client HTTP)
 
 Socle Python autonome pour construire un flux DPAE au format XML `FR_DUE_Upload`
-et le transmettre à l'API URSSAF. Ce paquet est la première vague du chantier
+et l'échanger avec l'API URSSAF. Ce paquet est la première vague du chantier
 DPAE : il ne contient **aucun** DocType, aucune écriture métier et aucun accès à
 une base Frappe.
 
@@ -9,35 +9,49 @@ une base Frappe.
 
 | Référence | Usage ici |
 | --- | --- |
-| Guide `NAT/5492`, octobre 2021, « L'API DPAE — Guide d'implémentation » | `POST /deposer-dsn/1.0/`, corps gzip, `Content-Type: text/plain`, table d'adressage des services, exemple officiel `FR_DUE_Upload`, rétention des retours (13 mois en consultation, 3 mois au téléchargement) |
+| Guide `NAT/5492`, octobre 2021, « L'API DPAE — Guide d'implémentation » | `POST /deposer-dsn/1.0/`, corps gzip, `Content-Type: text/plain`, table d'adressage des services, exemple officiel `FR_DUE_Upload`, rétention des retours (13 mois en consultation, 3 mois au téléchargement), port `8443` des concentrateurs |
 | FAQ `NAT/5493`, « API DPAE » | `service=25` (déclarant direct ou tiers déclarant), `service=98` (concentrateur) ; indicateur de test `1` en XML, `120` en réel ; `C_VERSION=TST` en TXT ; pas de sandbox DPAE distincte — le test se fait sur le service de production en mode test |
-| Swagger « DPAE v1.0.0 » | authentification XML avec `siret`, `nom`, `prenom`, `motdepasse`, `service` ; jeton ensuite porté par `Authorization: DPAELogin jeton=...` |
-| Guide `DSN_Guide-implementation-API` (référence [2] du guide DPAE) | noms de ressources des retours, identiques en DSN et en DPAE (`/consulter-retours-dsn`, `/telecharger-retour-dsn`) |
+| Swagger « DPAE v1.0.0 » | authentification XML avec `siret`, `nom`, `prenom`, `motdepasse`, `service`, `Content-Type: application/xml` ; jeton ensuite porté par `Authorization: DPAELogin jeton=...` ; dépôt unitaire (un salarié par flux) ; ressources de retours `lister-retours-declarant`, `lister-retours-flux`, `telecharger-retour` |
+| `NAT/5491` | règles de déclaration : NIR de 13 ou 15 caractères avec les cas `2A`/`2B`, département de naissance obligatoire, types de contrat `1`/`2`/`3`, fenêtre de date d'embauche, service de santé obligatoire sauf CTT |
 
 **Limite de vérification.** Les hôtes `*.urssaf.fr` sont injoignables depuis
 l'atelier de forge : la connexion TCP vers `depot.dpae-edi.urssaf.fr:443` et vers
-`portailapi.urssaf.fr` n'aboutit pas. La FAQ `NAT/5493` et le Swagger `DPAE v1.0.0`
-n'ont donc pas pu être relus pendant ce chantier ; leurs règles (codes service,
-indicateurs test/réel, champs d'authentification, en-tête du jeton) sont reprises
-du plan de forge, lui-même adossé à ces deux documents. Les deux enveloppes qui ne
-figurent pas dans le guide `NAT/5492` sont isolées dans une seule fonction chacune
-et signalées plus bas dans « Limites » : le corps d'authentification et le corps
-des demandes de retours.
+`portailapi.urssaf.fr` n'aboutit pas. La FAQ `NAT/5493`, le Swagger `DPAE v1.0.0`
+et le document `NAT/5491` n'ont donc pas pu être relus pendant ce chantier : leurs
+règles sont reprises du plan de forge et du contrat de gate. Les points qui en
+dépendent sont marqués « à confirmer » ci-dessous et dans le code.
 
 ## Contenu
 
 | Module | Rôle |
 | --- | --- |
-| `constants.py` | URLs, chemins, codes service, indicateurs test/réel, namespaces — valeurs gelées, définies une seule fois |
+| `constants.py` | URLs, ressources, codes service, indicateurs test/réel, namespaces, constantes `NAT/5491` — définies une seule fois |
 | `models.py` | `Employer`, `Employee`, `Contract`, `EmployeeGroup`, `DpaeDues` : porteurs de données, valeurs fournies telles quelles |
-| `validation.py` | `validate_dues()` : retourne la liste des `ValidationIssue` (champ + message) |
-| `xml_builder.py` | `build_dpae_xml()` : document XML `ISO-8859-1`, mode test par défaut |
-| `config.py` | `DpaeConfig` : identifiants, quatre URLs configurables, port concentrateur optionnel |
-| `client.py` | `DpaeClient` : `authenticate()`, `deposit()`, `consult_returns()`, `download_return()` |
-| `tests/` | suite hors ligne, serveur HTTP loopback réel |
+| `validation.py` | `validate_dues()` : liste des `ValidationIssue` (champ + message), règles `NAT/5491` incluses |
+| `xml_builder.py` | `build_dpae_xml()` : document `ISO-8859-1`, mode test par défaut |
+| `config.py` | `DpaeConfig` : identifiants, quatre URLs et ressources configurables, port concentrateur optionnel, racine d'authentification configurable |
+| `client.py` | `DpaeClient` : `authenticate()`, `deposit()`, `list_returns_by_declarant()`, `list_returns_by_flux()`, `download_return()` |
+| `tests/` | suite hors ligne, serveur HTTP loopback réel, contrôles rouges |
 
 Aucun module n'importe `frappe` et aucun appel réseau n'a lieu à l'import ni à la
 construction d'un `DpaeClient`.
+
+## Services appelés
+
+| Service | Méthode | Ressource |
+| --- | --- | --- |
+| Authentification | `POST` | `https://mon.urssaf.fr/authentifier_dpae`, `Content-Type: application/xml` |
+| Dépôt | `POST` | `https://depot.dpae-edi.urssaf.fr/deposer-dsn/1.0/`, corps gzip, `Content-Type: text/plain`, `Content-Encoding: gzip` |
+| Retours — déclarant | `GET` | `/lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]` |
+| Retours — flux | `GET` | `/lister-retours-flux/1.0/{idFlux}` |
+| Retours — téléchargement | `GET` | `/telecharger-retour/1.0/{idFlux}/{idRetour}` |
+
+Les trois services de retours sont des **GET sans corps**, avec paramètres de
+chemin. Les dates doivent être des jours `YYYY-MM-DD` réels et les identifiants
+un unique segment alphanumérique (lettres, chiffres, `.`, `_`, `-`) ; toute autre
+valeur lève `DpaeRequestError` **avant** la construction de l'URL, donc avant tout
+appel réseau. Après authentification, chaque appel porte
+`Authorization: DPAELogin jeton=...`.
 
 ## Utilisation
 
@@ -61,26 +75,26 @@ dues = DpaeDues(
 				surname="TEST",
 				christian_name="Alain",
 				sex_code="1",
-				nir="1000000000000",
+				nir="1000000000000",  # ou les 15 caractères avec la clé
 				nir_key="99",
 				birth_date="1970-01-01",
 				birth_town="PARIS",
-				birth_department_code="75",
+				birth_department_code="75",  # obligatoire
 			),
 			contract=Contract(
 				start_date="2015-07-17",
 				start_time="12:30:00",
-				nature_code="CDI",
-				health_service_code="387",
+				contract_type="1",  # 1 CDI, 2 CDD, 3 CTT
+				nature_code="CDI",  # valeur de FR_Contract.Nature.Code
+				health_service_code="387",  # sauf CTT
 				end_date="2015-09-15",
 			),
 		)
 	],
 )
 
-issues = validate_dues(dues)  # [] si le flux est complet
-payload = build_dpae_xml(dues)  # mode test, indicateur 1, encodage ISO-8859-1
-# payload = build_dpae_xml(dues, mode="real")  # indicateur 120, jamais par défaut
+issues = validate_dues(dues, declared_on="2015-07-10")  # [] si le flux est complet
+payload = build_dpae_xml(dues, declared_on="2015-07-10")  # mode test, indicateur 1
 
 config = DpaeConfig(
 	siret="99999999999999",
@@ -91,14 +105,13 @@ config = DpaeConfig(
 )
 client = DpaeClient(config)
 client.authenticate()  # jeton gardé en mémoire seulement
-client.deposit(payload)  # gzip -> /deposer-dsn/1.0/
-client.consult_returns(request_xml)  # /consulter-retours-dsn/1.0/
-client.download_return(request_xml)  # /telecharger-retour-dsn/1.0/
+client.deposit(payload)  # POST gzip -> /deposer-dsn/1.0/
+client.list_returns_by_declarant("2026-01-05", "2026-02-05")
+client.list_returns_by_flux("FLUX-1")
+client.download_return("FLUX-1", "RET-1")
 ```
 
 ## Mode test et mode réel
-
-Le mode est le seul axe qui sépare un dépôt de test d'un dépôt réel.
 
 | `mode` | `FR_DUE_Upload.Test.Indicator` | Usage |
 | --- | --- | --- |
@@ -112,7 +125,7 @@ de passer un indicateur directement.
 
 Deuxième verrou, côté transport : `DpaeClient.deposit()` refuse tout flux portant
 l'indicateur `120` tant que `DpaeConfig.allow_real_deposit` n'est pas explicitement
-`True`, et il refuse alors sans rien envoyer.
+`True`, et il refuse sans rien envoyer.
 
 ## Configuration
 
@@ -126,31 +139,27 @@ l'indicateur `120` tant que `DpaeConfig.allow_real_deposit` n'est pas explicitem
 | `service` | `"25"` | `25` déclarant direct / tiers déclarant, `98` concentrateur |
 | `auth_url` | `https://mon.urssaf.fr/authentifier_dpae` | URL complète d'authentification |
 | `deposit_url` | `https://depot.dpae-edi.urssaf.fr` | base du dépôt |
-| `consult_url` | `https://consultation.dpae-edi.urssaf.fr` | base de la consultation |
+| `consult_url` | `https://consultation.dpae-edi.urssaf.fr` | base des consultations |
 | `download_url` | `https://telechargement.dpae-edi.urssaf.fr` | base du téléchargement |
 | `deposit_path` | `/deposer-dsn/1.0/` | ressource de dépôt |
-| `consult_path` | `/consulter-retours-dsn/1.0/` | ressource de consultation |
-| `download_path` | `/telecharger-retour-dsn/1.0/` | ressource de téléchargement |
-| `concentrator_port` | `None` | port `8443` pour un concentrateur, appliqué au dépôt, à la consultation et au téléchargement — jamais à l'authentification ; inutile pour un déclarant direct |
+| `list_declarant_path` | `/lister-retours-declarant/1.0` | ressource de consultation par déclarant |
+| `list_flux_path` | `/lister-retours-flux/1.0` | ressource de consultation par flux |
+| `download_path` | `/telecharger-retour/1.0` | ressource de téléchargement |
+| `auth_root_element` | `Authentication` | racine XML de l'authentification — **hypothèse à confirmer** avec le compte abonné |
+| `concentrator_port` | `None` | port `8443` pour un concentrateur, appliqué au dépôt et aux retours — jamais à l'authentification |
 | `timeout` | `30.0` | délai HTTP en secondes |
 | `allow_real_deposit` | `False` | autorise un dépôt portant l'indicateur `120` |
 
-Table d'adressage (guide `NAT/5492`) :
-
-| Service | URL | Chemin |
-| --- | --- | --- |
-| Authentification | `https://mon.urssaf.fr/authentifier_dpae` | — |
-| Dépôt | `https://depot.dpae-edi.urssaf.fr` | `/deposer-dsn/1.0/` |
-| Retours — consultation | `https://consultation.dpae-edi.urssaf.fr` | `/consulter-retours-dsn/1.0/` |
-| Retours — téléchargement | `https://telechargement.dpae-edi.urssaf.fr` | `/telecharger-retour-dsn/1.0/` |
-
-Les concentrateurs précisent le port `8443` sur le dépôt, la consultation et le
-téléchargement, jamais sur l'authentification.
+Les trois ressources de retours sont paramétrées par chemin : elles ne doivent ni
+commencer sans `/` ni finir par `/` (un paramètre est ajouté ensuite), et cette
+contrainte est vérifiée à la construction.
 
 ## Validation locale
 
-`validate_dues()` couvre les champs de l'exemple officiel. Chaque rejet porte le
-chemin du champ (`employer.siret`, `employee_groups[0].employee.nir`, …).
+`validate_dues(dues, *, declared_on=None, enforce_hire_window=True,
+allow_multiple_employees=False)` couvre l'exemple officiel et les règles
+`NAT/5491`. Chaque rejet porte le chemin du champ (`employer.siret`,
+`employee_groups[0].employee.nir`, …).
 
 | Champ | Règle |
 | --- | --- |
@@ -162,21 +171,33 @@ chemin du champ (`employer.siret`, `employee_groups[0].employee.nir`, …).
 | `employer.phone_number` | facultatif, encodable en `ISO-8859-1` |
 | `employee.surname`, `employee.christian_name` | présents, sans espace de bord |
 | `employee.sex_code` | `1` ou `2` |
-| `employee.nir` | présent, 13 chiffres |
-| `employee.nir_key` | présente, 2 chiffres |
-| `employee.birth_date` | date `YYYY-MM-DD` |
+| `employee.nir` | présent, **13 caractères ou 15** avec la clé ; structure : sexe (1/2), date, département (dont 2A/2B), commune, ordre |
+| `employee.nir_key` | requise si le NIR fait 13 caractères ; pour un NIR de 15, la clé est dans la valeur et une clé fournie doit concorder |
+| `employee.birth_date` | date `YYYY-MM-DD` réelle |
 | `employee.birth_town` | présent |
-| `employee.birth_department_code` | facultatif ; `75`, `2A` ou `971` |
-| `contract.start_date` | date `YYYY-MM-DD` |
+| `employee.birth_department_code` | **obligatoire** ; `75`, `2A`, `971` |
+| `contract.start_date` | date `YYYY-MM-DD` réelle, dans la fenêtre d'embauche |
 | `contract.start_time` | `HH:MM` ou `HH:MM:SS`, valeurs dans les bornes |
-| `contract.nature_code` | présent, sans espace |
-| `contract.health_service_code` | présent, numérique |
+| `contract.contract_type` | **`1` (CDI), `2` (CDD) ou `3` (CTT)** |
+| `contract.nature_code` | présent, sans espace (valeur de `FR_Contract.Nature.Code`) |
+| `contract.health_service_code` | présent et numérique, **sauf pour un CTT (`contract_type = 3`)** |
 | `contract.end_date` | facultatif ; date `YYYY-MM-DD` si fournie |
+| `employee_groups` | **un seul salarié par flux** par défaut (dépôt unitaire) |
+
+La **fenêtre d'embauche** (`HIRE_WINDOW_DAYS = 8`) exige que la date de début
+tombe entre la date de déclaration et huit jours après elle. `declared_on`
+accepte une `date` ou une chaîne `YYYY-MM-DD` ; il vaut `date.today()` par défaut
+et reste injectable pour rejouer un dossier passé de façon déterministe.
+`enforce_hire_window=False` est une décision explicite de l'appelant, jamais un
+repli silencieux. La multi-embauche (`allow_multiple_employees=True`) n'est
+admise qu'une fois validée contractuellement.
 
 Toutes les valeurs texte doivent être encodables en `ISO-8859-1`, sinon le champ
 est rejeté. Une valeur absente n'est jamais remplacée : l'élément correspondant
-est simplement omis du document, et un champ obligatoire absent fait échouer
-`build_dpae_xml()` avec `DpaeValidationError`.
+est omis du document, et un champ obligatoire absent fait échouer
+`build_dpae_xml()` avec `DpaeValidationError`. Un NIR de 15 caractères est scindé
+en base de 13 et clé de 2 pour remplir les deux éléments documentés — c'est une
+décomposition de la valeur fournie, pas une fabrication.
 
 ## Sécurité
 
@@ -185,10 +206,9 @@ est simplement omis du document, et un champ obligatoire absent fait échouer
   l'opération, l'URL, le statut et la taille du corps ;
 - `DpaeConfig.__repr__` masque `motdepasse` ;
 - les réponses XML et les erreurs HTTP sont conservées telles quelles
-  (`DpaeResponse`, `DpaeHttpError.status` / `.body`) pour analyse, sans être
-  recopiées dans les logs ;
+  (`DpaeResponse`, `DpaeHttpError.status` / `.body`) sans être recopiées en log ;
 - aucun identifiant réel, aucun NIR réel et aucun jeton ne figure dans ce dépôt :
-  les fixtures des tests utilisent les valeurs fictives de l'exemple public
+  les fixtures reprennent les valeurs fictives de l'exemple public
   (`99999999999999`, `1000000000000`) et des mots de passe manifestement faux.
 
 ## Tests
@@ -200,34 +220,42 @@ python3 -m unittest discover -s hrms/hr/dpae/tests -p 'test_*.py'
 
 Les tests n'utilisent ni mock du client ni réseau externe : un vrai
 `ThreadingHTTPServer` est démarré sur `127.0.0.1` et reçoit de vraies requêtes
-(chemin, en-têtes, corps gzip décompressé). `test_network_isolation.py` installe
-en plus, pour toute la durée de la suite, un garde qui refuse toute connexion ou
-résolution DNS hors loopback, et vérifie dans un sous-processus que l'import du
-paquet ne déclenche aucun appel réseau. Le paquet est chargé par chemin de fichier
-— sans importer `hrms`, dont l'`__init__` requiert Frappe — ce qui prouve
-l'absence de dépendance à Frappe.
+(méthode, chemin, en-têtes, corps gzip décompressé, corps vide des GET).
+`test_network_isolation.py` installe pour toute la durée de la suite un garde qui
+refuse toute connexion ou résolution DNS hors loopback, et vérifie dans un
+sous-processus que l'import du paquet ne déclenche aucun appel réseau. Le paquet
+est chargé par chemin de fichier — sans importer `hrms`, dont l'`__init__`
+requiert Frappe — ce qui prouve l'absence de dépendance à Frappe.
 
-## Limites assumées
+`test_red_controls.py` verrouille les défauts corrigés : chaque test y échoue sur
+le commit précédent (`2cafaf0`) et passe sur la version courante — POST avec corps
+pour les retours, chemins inventés, `text/plain` à l'authentification, NIR
+restreint à 13 chiffres, département de naissance facultatif, type de contrat non
+contrôlé, service de santé imposé même en CTT, fenêtre d'embauche ignorée,
+multi-embauche implicite.
+
+## Limites et points à confirmer
 
 1. **Pas de validation XSD.** Le XSD DPAE ne fait pas partie de la documentation
-   disponible : ce socle reproduit la structure de l'exemple officiel et garantit
-   un XML parsable, il ne prétend pas être valide au sens du schéma.
+   disponible : le socle reproduit la structure de l'exemple officiel et garantit
+   un XML parsable, sans prétendre être valide au sens du schéma.
 2. **Format TXT non implémenté.** Le format à plat (990 caractères) n'est pas
-   livré ; seul le XML l'est. `C_VERSION=TST` en TXT n'est donc pas géré ici.
-3. **Enveloppe d'authentification non confirmée.** Le guide `NAT/5492` ne montre
-   pas le corps d'authentification. `DpaeClient.build_auth_body()` produit un XML
-   `<Authentication>` avec les cinq champs documentés ; c'est le point à corriger
-   en premier si le Swagger confirme un autre nom d'enveloppe.
-4. **Corps des demandes de retours.** Les services de consultation et de
-   téléchargement sont adressés et authentifiés correctement, mais le schéma de
-   leur corps de requête n'est pas documenté dans le guide : `consult_returns()`
-   et `download_return()` transmettent le corps fourni par l'appelant, sans le
-   construire, et sans compression. Les en-têtes et la réponse sont réels.
-5. **Chemins de retours.** `/consulter-retours-dsn/1.0/` et
-   `/telecharger-retour-dsn/1.0/` suivent la convention de ressource DSN rappelée
-   par le guide ; ils sont configurables et n'ont pas été confrontés à un dépôt
-   réel.
-6. **Aucun dépôt réel effectué.** Le socle n'a jamais été exécuté contre
+   livré ; seul le XML l'est. `C_VERSION=TST` en TXT n'est donc pas géré.
+3. **Racine d'authentification — à confirmer.** Le guide `NAT/5492` ne montre pas
+   le corps d'authentification et le Swagger n'a pas pu être lu. `Authentication`
+   est une hypothèse, modifiable via `auth_root_element` ; c'est le premier point
+   à confirmer avec le compte abonné.
+4. **Vocabulaire de `FR_Contract.Nature.Code` — à confirmer.** Seul l'exemple
+   officiel publie une valeur (`CDI`). `nature_code` est donc fourni par
+   l'appelant et rendu tel quel ; le type `NAT/5491` (`1`/`2`/`3`) est un champ
+   distinct, utilisé par la validation et **non rendu** dans le XML, faute de
+   vocabulaire publié.
+5. **Fenêtre d'embauche — à confirmer.** `HIRE_WINDOW_DAYS = 8` et la règle
+   « avant l'embauche ou le jour même » viennent de `NAT/5491` tel que relayé par
+   le contrat ; le document n'a pas pu être relu.
+6. **Multi-embauche désactivée.** Le Swagger décrit un dépôt unitaire ; le socle
+   refuse plus d'un salarié par flux tant que la multi-embauche n'est pas validée.
+7. **Aucun dépôt réel effectué.** Le socle n'a jamais été exécuté contre
    `urssaf.fr` : la validation de bout en bout en mode test reste à faire avec un
    compte abonné.
 
@@ -237,14 +265,16 @@ l'absence de dépendance à Frappe.
    par l'appelant, jamais un littéral ni un message) : SIRET 14 chiffres, `nom` et
    `prenom` exacts de « Mon profil > gérer mes coordonnées », mot de passe du
    compte abonné, `service` `25` ou `98`.
-2. Pour un concentrateur : `service="98"`, `concentrator_port=8443`, SIRET du
-   concentrateur à l'authentification et SIRET employeur dans le flux.
-3. Construire le flux avec `build_dpae_xml(dues)` — donc indicateur `1`, mode
-   test — et vérifier `validate_dues(dues) == []`.
+2. Confirmer avec l'Urssaf la racine XML d'authentification et, si le compte est
+   concentrateur, le port `8443` (`service="98"`, `concentrator_port=8443`, SIRET
+   du concentrateur à l'authentification et SIRET employeur dans le flux).
+3. Construire le flux avec `build_dpae_xml(dues)` — indicateur `1`, mode test — et
+   vérifier `validate_dues(dues) == []` avec la vraie date de déclaration.
 4. `client.authenticate()`, puis `client.deposit(payload)`.
-5. Suivre le retour avec `client.consult_returns(...)`, télécharger avec
+5. Suivre les retours avec `client.list_returns_by_declarant(...)` ou
+   `client.list_returns_by_flux(...)`, télécharger avec
    `client.download_return(...)` ; la consultation couvre 13 mois, le
    téléchargement 3 mois.
-6. Un dépôt en mode réel (`mode="real"` **et** `allow_real_deposit=True`) exige un
-   accord humain explicite, un vrai embauché et la revue des retours AEE/AR/BAN/
-   CCO/BIS avant toute mise en production.
+6. Un dépôt réel (`mode="real"` **et** `allow_real_deposit=True`) exige un accord
+   humain explicite, un vrai embauché et la revue des retours AEE/AR/BAN/CCO/BIS
+   avant toute mise en production.

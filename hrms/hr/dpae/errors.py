@@ -48,6 +48,14 @@ class DpaeConfigError(DpaeError):
 	"""
 
 
+class DpaeRequestError(DpaeError):
+	"""Raised when a service parameter (date, flow id, return id) is unusable.
+
+	Parameters are validated before the URL is assembled, so an invalid value
+	never reaches the network.
+	"""
+
+
 class DpaeAuthError(DpaeError):
 	"""Raised when the authentication endpoint yields no usable token."""
 

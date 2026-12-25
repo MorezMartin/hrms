@@ -2,10 +2,21 @@
 
 """HTTP client for the URSSAF DPAE API.
 
-Sequence: authenticate with the five documented XML fields, then send the token
-back in ``Authorization: DPAELogin jeton=...`` on deposit, consultation and
-download. The deposit body is a gzip flow posted to ``/deposer-dsn/1.0/`` with
-``Content-Type: text/plain`` and ``Content-Encoding: gzip``.
+Sequence: authenticate with the five documented XML fields and
+``Content-Type: application/xml``, then send the token back in
+``Authorization: DPAELogin jeton=...`` on deposit and on every return service.
+
+Services, as documented:
+
+* deposit — ``POST /deposer-dsn/1.0/`` with a gzip body,
+  ``Content-Type: text/plain`` and ``Content-Encoding: gzip``;
+* returns by declarant — ``GET /lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``;
+* returns by flow — ``GET /lister-retours-flux/1.0/{idFlux}``;
+* download — ``GET /telecharger-retour/1.0/{idFlux}/{idRetour}``.
+
+The three return services are GET requests with **path** parameters and an empty
+body: parameters are validated and encoded by :mod:`hrms.hr.dpae.config` before
+the URL exists, so an unusable value never reaches the network.
 
 Nothing is sent at import or at construction time: the network is only reached
 when an explicit call is made. The password and the token are never logged, never
@@ -25,7 +36,10 @@ from xml.sax.saxutils import escape
 
 from .config import DpaeConfig
 from .constants import (
+	AUTH_CONTENT_TYPE,
+	AUTH_FIELDS,
 	AUTH_HEADER_PREFIX,
+	DEPOSIT_CONTENT_TYPE,
 	REAL_INDICATOR,
 	XML_DECLARATION,
 	XML_ENCODING,
@@ -33,7 +47,6 @@ from .constants import (
 from .errors import DpaeAuthError, DpaeConfigError, DpaeHttpError, DpaeTransportError
 from .xml_builder import payload_is_real_mode
 
-DEFAULT_CONTENT_TYPE = "text/plain"
 TOKEN_ELEMENT_NAMES = ("jeton", "token")
 
 
@@ -96,8 +109,15 @@ class DpaeClient:
 	def _log(self, event: str, url: str, status, size: int) -> None:
 		self._logger.info("dpae %s %s -> %s (%d bytes)", event, url, status, size)
 
-	def _request(self, url: str, data: bytes, headers: dict) -> DpaeResponse:
-		request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+	def _request(self, url: str, *, headers: dict, method: str = "POST", data: bytes | None = None):
+		"""Perform one exchange, keeping the response body and the HTTP errors.
+
+		``data=None`` is what makes a GET body-less: ``urllib`` only sends a body
+		when ``data`` is not ``None``, so the return services carry no payload.
+		"""
+
+		request = urllib.request.Request(url, data=data, headers=headers, method=method)
+		event = method.lower()
 		try:
 			with self._opener.open(request, timeout=self.config.timeout) as response:
 				body = response.read()
@@ -108,31 +128,36 @@ class DpaeClient:
 				error_body = exc.read() if exc.fp else b""
 			finally:
 				exc.close()
-			self._log("http-error", url, exc.code, len(error_body))
+			self._log(f"{event}-http-error", url, exc.code, len(error_body))
 			raise DpaeHttpError(exc.code, error_body, url) from None
 		except urllib.error.URLError as exc:
-			self._log("transport-error", url, "-", 0)
+			self._log(f"{event}-transport-error", url, "-", 0)
 			raise DpaeTransportError(f"transport failure for {url}: {exc.reason}") from None
 
-		self._log("ok", url, status, len(body))
+		self._log(f"{event}-ok", url, status, len(body))
 		return DpaeResponse(status=status, headers=response_headers, body=body)
 
 	# --- authentication -----------------------------------------------------
 
 	def build_auth_body(self) -> bytes:
-		"""XML body with the five documented authentication fields."""
+		"""XML body with the five documented authentication fields.
 
-		fields = (
-			("siret", self.config.siret),
-			("nom", self.config.nom),
-			("prenom", self.config.prenom),
-			("motdepasse", self.config.motdepasse),
-			("service", self.config.service),
-		)
-		lines = [XML_DECLARATION, "<Authentication>"]
-		for name, value in fields:
-			lines.append(f"   <{name}>{escape(str(value))}</{name}>")
-		lines.append("</Authentication>")
+		The root element comes from ``config.auth_root_element``; its default is a
+		hypothesis to confirm with the subscriber account, not a documented name.
+		"""
+
+		values = {
+			"siret": self.config.siret,
+			"nom": self.config.nom,
+			"prenom": self.config.prenom,
+			"motdepasse": self.config.motdepasse,
+			"service": self.config.service,
+		}
+		root = self.config.auth_root_element
+		lines = [XML_DECLARATION, f"<{root}>"]
+		for name in AUTH_FIELDS:
+			lines.append(f"   <{name}>{escape(str(values[name]))}</{name}>")
+		lines.append(f"</{root}>")
 		return ("\n".join(lines) + "\n").encode(XML_ENCODING)
 
 	@staticmethod
@@ -161,8 +186,9 @@ class DpaeClient:
 
 		response = self._request(
 			self.config.auth_endpoint(),
-			self.build_auth_body(),
-			{"Content-Type": DEFAULT_CONTENT_TYPE},
+			method="POST",
+			data=self.build_auth_body(),
+			headers={"Content-Type": AUTH_CONTENT_TYPE},
 		)
 		self._token = self.extract_token(response.body)
 
@@ -188,36 +214,36 @@ class DpaeClient:
 
 		return self._request(
 			self.config.deposit_endpoint(),
-			gzip.compress(raw, mtime=0),
-			{
-				"Content-Type": DEFAULT_CONTENT_TYPE,
+			method="POST",
+			data=gzip.compress(raw, mtime=0),
+			headers={
+				"Content-Type": DEPOSIT_CONTENT_TYPE,
 				"Content-Encoding": "gzip",
 				"Authorization": self._authorization_header(),
 			},
 		)
 
-	def consult_returns(self, body: bytes | str | None = None) -> DpaeResponse:
-		"""Query the return-tracking service (13 months of history)."""
+	def list_returns_by_declarant(self, date_debut, date_fin=None) -> DpaeResponse:
+		"""``GET /lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``.
 
-		payload = body.encode(XML_ENCODING) if isinstance(body, str) else (body or b"")
-		return self._request(
-			self.config.consult_endpoint(),
-			payload,
-			{
-				"Content-Type": DEFAULT_CONTENT_TYPE,
-				"Authorization": self._authorization_header(),
-			},
-		)
+		``date_debut`` and ``date_fin`` are ISO dates (``YYYY-MM-DD``); the window
+		covers 13 months of tracking history.
+		"""
 
-	def download_return(self, body: bytes | str | None = None) -> DpaeResponse:
-		"""Download a return file (3 months of retention on the DPAE side)."""
+		url = self.config.list_returns_declarant_endpoint(date_debut, date_fin)
+		return self._request(url, method="GET", headers={"Authorization": self._authorization_header()})
 
-		payload = body.encode(XML_ENCODING) if isinstance(body, str) else (body or b"")
-		return self._request(
-			self.config.download_endpoint(),
-			payload,
-			{
-				"Content-Type": DEFAULT_CONTENT_TYPE,
-				"Authorization": self._authorization_header(),
-			},
-		)
+	def list_returns_by_flux(self, id_flux) -> DpaeResponse:
+		"""``GET /lister-retours-flux/1.0/{idFlux}``."""
+
+		url = self.config.list_returns_flux_endpoint(id_flux)
+		return self._request(url, method="GET", headers={"Authorization": self._authorization_header()})
+
+	def download_return(self, id_flux, id_retour) -> DpaeResponse:
+		"""``GET /telecharger-retour/1.0/{idFlux}/{idRetour}``.
+
+		Returns are downloadable for 3 months on the DPAE side, then purged.
+		"""
+
+		url = self.config.download_return_endpoint(id_flux, id_retour)
+		return self._request(url, method="GET", headers={"Authorization": self._authorization_header()})

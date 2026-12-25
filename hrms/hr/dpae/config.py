@@ -2,9 +2,15 @@
 
 """Configuration of the DPAE client.
 
-Four endpoints are configurable and default to the values of the guide NAT/5492
-service table. The concentrator port (``8443``) is configurable but stays
-optional: a direct declarant must not be forced to use it.
+Four service bases are configurable and default to the values of the guide
+NAT/5492 addressing table. The concentrator port (``8443``) is configurable but
+stays optional: a direct declarant must not be forced to use it, and it never
+applies to authentication.
+
+The return services are GET resources with **path** parameters, so this module
+validates and percent-encodes every parameter before assembling a URL: an
+unusable date, flow id or return id raises
+:class:`~hrms.hr.dpae.errors.DpaeRequestError` and never reaches the network.
 
 The password is kept out of ``repr`` so a configuration object can be logged or
 echoed without leaking a secret.
@@ -12,25 +18,59 @@ echoed without leaking a secret.
 
 from __future__ import annotations
 
+import datetime
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .constants import (
 	CONCENTRATOR_PORT,
-	CONSULT_PATH,
+	DEFAULT_AUTH_ROOT_ELEMENT,
 	DEFAULT_AUTH_URL,
 	DEFAULT_CONSULT_URL,
 	DEFAULT_DEPOSIT_URL,
 	DEFAULT_DOWNLOAD_URL,
 	DEPOSIT_PATH,
 	DOWNLOAD_PATH,
+	LIST_DECLARANT_PATH,
+	LIST_FLUX_PATH,
 	SERVICE_CODES,
 	SERVICE_DIRECT,
 )
-from .errors import DpaeConfigError
+from .errors import DpaeConfigError, DpaeRequestError
 
 SIRET_RE = re.compile(r"^\d{14}$")
+XML_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+#: A flow id or a return id is a single opaque path segment. ``/``, whitespace
+#: and anything else outside this set is refused rather than escaped, because a
+#: service identifier is never expected to contain them.
+RETURN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def encode_path_date(value, label: str) -> str:
+	"""Validate an ``YYYY-MM-DD`` date and return it percent-encoded."""
+
+	text = value.strip() if isinstance(value, str) else None
+	if not text or not DATE_RE.match(text):
+		raise DpaeRequestError(f"{label} must be an ISO date (YYYY-MM-DD), got {value!r}")
+	try:
+		datetime.date.fromisoformat(text)
+	except ValueError:
+		raise DpaeRequestError(f"{label} is not an existing calendar day: {text!r}") from None
+	return quote(text, safe="")
+
+
+def encode_path_id(value, label: str) -> str:
+	"""Validate a flow/return identifier and return it percent-encoded."""
+
+	text = value.strip() if isinstance(value, str) else None
+	if not text or not RETURN_ID_RE.match(text):
+		raise DpaeRequestError(
+			f"{label} must be a single alphanumeric segment (letters, digits, '.', '_', '-'), got {value!r}"
+		)
+	return quote(text, safe="")
 
 
 def build_endpoint(base: str, path: str, port: int | None = None) -> str:
@@ -61,13 +101,25 @@ class DpaeConfig:
 	prenom: str
 	motdepasse: str = field(repr=False)
 	service: str = SERVICE_DIRECT
+
 	auth_url: str = DEFAULT_AUTH_URL
 	deposit_url: str = DEFAULT_DEPOSIT_URL
 	consult_url: str = DEFAULT_CONSULT_URL
 	download_url: str = DEFAULT_DOWNLOAD_URL
+
 	deposit_path: str = DEPOSIT_PATH
-	consult_path: str = CONSULT_PATH
+	list_declarant_path: str = LIST_DECLARANT_PATH
+	list_flux_path: str = LIST_FLUX_PATH
 	download_path: str = DOWNLOAD_PATH
+
+	#: Root element of the authentication payload.
+	#:
+	#: The default is a hypothesis "à confirmer contractuellement": neither the
+	#: guide NAT/5492 nor a readable Swagger confirms the element name, so it is
+	#: configurable and the caller is expected to confirm it with the subscriber
+	#: account before a real deposit.
+	auth_root_element: str = DEFAULT_AUTH_ROOT_ELEMENT
+
 	concentrator_port: int | None = None
 	timeout: float = 30.0
 	allow_real_deposit: bool = False
@@ -88,6 +140,15 @@ class DpaeConfig:
 				f"service must be one of {SERVICE_CODES} (25 direct declarant, 98 concentrator)"
 			)
 
+		if not isinstance(self.auth_root_element, str) or not XML_NAME_RE.match(
+			self.auth_root_element.strip()
+		):
+			raise DpaeConfigError(
+				"auth_root_element must be a valid XML element name "
+				f"(default {DEFAULT_AUTH_ROOT_ELEMENT!r} is a hypothesis to confirm)"
+			)
+		self.auth_root_element = self.auth_root_element.strip()
+
 		if self.concentrator_port is not None:
 			port = self.concentrator_port
 			if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -98,9 +159,15 @@ class DpaeConfig:
 		if not isinstance(self.timeout, (int, float)) or isinstance(self.timeout, bool) or self.timeout <= 0:
 			raise DpaeConfigError("timeout must be a positive number of seconds")
 
-		for name in ("deposit_path", "consult_path", "download_path"):
-			if not str(getattr(self, name)).startswith("/"):
-				raise DpaeConfigError(f"{name} must start with '/'")
+		if not str(self.deposit_path).startswith("/"):
+			raise DpaeConfigError("deposit_path must start with '/'")
+
+		for name in ("list_declarant_path", "list_flux_path", "download_path"):
+			path = str(getattr(self, name))
+			if not path.startswith("/") or path.endswith("/"):
+				raise DpaeConfigError(
+					f"{name} must start with '/' and must not end with '/' (a path parameter is appended)"
+				)
 
 	def auth_endpoint(self) -> str:
 		"""Authentication URL. The concentrator port never applies here."""
@@ -110,8 +177,23 @@ class DpaeConfig:
 	def deposit_endpoint(self) -> str:
 		return build_endpoint(self.deposit_url, self.deposit_path, self.concentrator_port)
 
-	def consult_endpoint(self) -> str:
-		return build_endpoint(self.consult_url, self.consult_path, self.concentrator_port)
+	def list_returns_declarant_endpoint(self, date_debut, date_fin=None) -> str:
+		"""``GET {consult}/lister-retours-declarant/1.0/{dateDebut}[/{dateFin}]``."""
 
-	def download_endpoint(self) -> str:
-		return build_endpoint(self.download_url, self.download_path, self.concentrator_port)
+		url = build_endpoint(self.consult_url, self.list_declarant_path, self.concentrator_port)
+		url = f"{url}/{encode_path_date(date_debut, 'date_debut')}"
+		if date_fin is not None:
+			url = f"{url}/{encode_path_date(date_fin, 'date_fin')}"
+		return url
+
+	def list_returns_flux_endpoint(self, id_flux) -> str:
+		"""``GET {consult}/lister-retours-flux/1.0/{idFlux}``."""
+
+		url = build_endpoint(self.consult_url, self.list_flux_path, self.concentrator_port)
+		return f"{url}/{encode_path_id(id_flux, 'id_flux')}"
+
+	def download_return_endpoint(self, id_flux, id_retour) -> str:
+		"""``GET {download}/telecharger-retour/1.0/{idFlux}/{idRetour}``."""
+
+		url = build_endpoint(self.download_url, self.download_path, self.concentrator_port)
+		return f"{url}/{encode_path_id(id_flux, 'id_flux')}/{encode_path_id(id_retour, 'id_retour')}"

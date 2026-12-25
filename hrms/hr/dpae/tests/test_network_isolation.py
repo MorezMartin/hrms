@@ -4,9 +4,9 @@
 
 Importing this module installs a process-wide guard that refuses every
 non-loopback socket connection and DNS resolution. Discovery imports all test
-modules before running the first test, so the whole suite below runs under that
-guard: any accidental call to ``urssaf.fr`` would fail loudly here instead of
-silently reaching the network.
+modules before running the first test, so the whole suite runs under that guard:
+any accidental call to ``urssaf.fr`` would fail loudly here instead of silently
+reaching the network.
 """
 
 from __future__ import annotations
@@ -43,19 +43,24 @@ class TestNoExternalCall(unittest.TestCase):
 
 	def test_full_flow_only_touches_loopback(self):
 		with support.LoopbackServer() as server:
-			config = support.fictional_config(server.base_url)
-			client = dpae.DpaeClient(config)
+			client = dpae.DpaeClient(support.fictional_config(server.base_url))
 			server.queue(200, b"<reponse><jeton>%s</jeton></reponse>" % support.FAKE_TOKEN.encode())
 			server.queue(200, b"<accuse/>")
+			server.queue(200, b"<retours/>")
 			server.queue(200, b"<retours/>")
 			server.queue(200, b"<retour/>")
 
 			client.authenticate()
-			client.deposit(dpae.build_dpae_xml(support.fictional_dues()))
-			client.consult_returns("<demande/>")
-			client.download_return("<demande/>")
+			client.deposit(support.build_flow())
+			client.list_returns_by_declarant("2026-01-05", "2026-02-05")
+			client.list_returns_by_flux("FLUX-1")
+			client.download_return("FLUX-1", "RET-1")
 
-			self.assertEqual(len(server.requests), 4)
+			self.assertEqual(len(server.requests), 5)
+			self.assertEqual(
+				[request["method"] for request in server.requests],
+				["POST", "POST", "GET", "GET", "GET"],
+			)
 			for request in server.requests:
 				self.assertTrue(request["path"].startswith("/"))
 
@@ -107,6 +112,19 @@ class TestNoExternalCall(unittest.TestCase):
 			with self.subTest(module=os.path.basename(path)):
 				self.assertNotIn("import frappe", content)
 				self.assertNotIn("from frappe", content)
+
+	def test_return_services_take_path_parameters_not_a_body(self):
+		# The return services are GET with path parameters: their signatures carry
+		# dates and identifiers, never a request payload.
+		import inspect
+
+		def parameters(name):
+			return list(inspect.signature(getattr(dpae.DpaeClient, name)).parameters)
+
+		self.assertEqual(parameters("list_returns_by_declarant"), ["self", "date_debut", "date_fin"])
+		self.assertEqual(parameters("list_returns_by_flux"), ["self", "id_flux"])
+		self.assertEqual(parameters("download_return"), ["self", "id_flux", "id_retour"])
+		self.assertFalse(hasattr(dpae.DpaeClient, "consult_returns"))
 
 
 def tearDownModule():

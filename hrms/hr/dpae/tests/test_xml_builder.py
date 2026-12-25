@@ -1,6 +1,6 @@
 # License: GNU General Public License v3. See license.txt
 
-"""XML generator tests: shape, namespaces, encoding, test/real gating."""
+"""XML generator tests: shape, namespaces, encoding, test/real gating, NIR split."""
 
 from __future__ import annotations
 
@@ -65,6 +65,19 @@ def _local_name(tag: str) -> str:
 	return tag.rsplit("}", 1)[-1]
 
 
+def _value(root, name: str):
+	"""Value of the first element whose local name is ``name``.
+
+	A dotted tag like ``FR_NNI.NIR.Identifier`` cannot be used as an ElementTree
+	path: the dots are read as separators, so the elements are matched by name.
+	"""
+
+	for element in root.iter():
+		if _local_name(element.tag) == name:
+			return element.text
+	return None
+
+
 def _skeleton(root) -> list[tuple[int, str]]:
 	shape = []
 
@@ -79,7 +92,7 @@ def _skeleton(root) -> list[tuple[int, str]]:
 
 class TestXmlShape(unittest.TestCase):
 	def setUp(self):
-		self.payload = dpae.build_dpae_xml(support.fictional_dues())
+		self.payload = support.build_flow()
 		self.text = self.payload.decode("ISO-8859-1")
 		self.root = ET.fromstring(self.payload)
 
@@ -132,16 +145,45 @@ class TestXmlShape(unittest.TestCase):
 		self.assertEqual(values["FR_Birth.Date"], "1970-01-01")
 		self.assertEqual(values["FR_Contract.StartContract.Date"], "2015-07-17")
 		self.assertEqual(values["FR_Contract.StartContract.Time"], "12:30:00")
+		# The label of the official example is rendered verbatim, not derived.
+		self.assertEqual(values["FR_Contract.Nature.Code"], "CDI")
 		self.assertEqual(values["FR_Contract.HealthService.Text"], "387")
 
-	def test_document_is_parsable_and_reparsable_byte_for_byte(self):
+	def test_document_is_parsable_and_reparsable(self):
 		reencoded = ET.tostring(self.root, encoding="ISO-8859-1")
 		self.assertEqual(_local_name(ET.fromstring(reencoded).tag), "FR_DUE_Upload")
 
 
+class TestNirRendering(unittest.TestCase):
+	def test_fifteen_character_nir_is_split_into_identifier_and_key(self):
+		dues = support.official_example_dues()
+		employee = dues.employee_groups[0].employee
+		employee.nir = "100000000000099"
+		employee.nir_key = None
+
+		root = ET.fromstring(support.build_flow(dues))
+		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1000000000000")
+		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), "99")
+
+	def test_thirteen_character_nir_keeps_the_separate_key(self):
+		dues = support.official_example_dues()
+		employee = dues.employee_groups[0].employee
+		employee.nir = "1000000000000"
+		employee.nir_key = "99"
+
+		root = ET.fromstring(support.build_flow(dues))
+		self.assertEqual(_value(root, "FR_NNI.NIR.Identifier"), "1000000000000")
+		self.assertEqual(_value(root, "FR_NNI.NIRKey.Text"), "99")
+
+	def test_split_nir_invents_nothing(self):
+		self.assertEqual(dpae.split_nir("1000000000000", "99"), ("1000000000000", "99"))
+		self.assertEqual(dpae.split_nir("100000000000099", None), ("1000000000000", "99"))
+		self.assertEqual(dpae.split_nir("1000000000000", None), ("1000000000000", None))
+
+
 class TestTestModeGate(unittest.TestCase):
 	def test_default_indicator_is_test(self):
-		payload = dpae.build_dpae_xml(support.fictional_dues())
+		payload = support.build_flow()
 		self.assertIn(
 			"<FR_DUE_Upload.Test.Indicator>1</FR_DUE_Upload.Test.Indicator>", payload.decode("ISO-8859-1")
 		)
@@ -153,20 +195,21 @@ class TestTestModeGate(unittest.TestCase):
 		self.assertEqual(dpae.indicator_for_mode("real"), "120")
 
 	def test_real_mode_requires_the_exact_word_real(self):
-		payload = dpae.build_dpae_xml(support.fictional_dues(), mode="real")
+		payload = support.build_flow(mode="real")
 		self.assertIn(
-			"<FR_DUE_Upload.Test.Indicator>120</FR_DUE_Upload.Test.Indicator>", payload.decode("ISO-8859-1")
+			"<FR_DUE_Upload.Test.Indicator>120</FR_DUE_Upload.Test.Indicator>",
+			payload.decode("ISO-8859-1"),
 		)
 		self.assertTrue(dpae.payload_is_real_mode(payload))
 
 	def test_real_mode_cannot_be_reached_by_accident(self):
 		for value in ("120", "REAL", "Real", " real", "real ", "", None, True, 1, 120, ["real"]):
 			with self.subTest(mode=value), self.assertRaises(dpae.DpaeConfigError):
-				dpae.build_dpae_xml(support.fictional_dues(), mode=value)
+				support.build_flow(mode=value)
 
 	def test_indicator_cannot_be_passed_directly(self):
 		with self.assertRaises(TypeError):
-			dpae.build_dpae_xml(support.fictional_dues(), indicator="120")
+			support.build_flow(indicator="120")
 
 	def test_real_payload_detection(self):
 		self.assertTrue(
@@ -184,40 +227,46 @@ class TestTestModeGate(unittest.TestCase):
 
 class TestNoFabrication(unittest.TestCase):
 	def test_absent_values_produce_no_element(self):
-		dues = support.fictional_dues()
+		dues = support.official_example_dues()
 		dues.employer.phone_number = None
 		group = dues.employee_groups[0]
 		group.contract.end_date = None
-		group.employee.birth_department_code = None
 
-		text = dpae.build_dpae_xml(dues).decode("ISO-8859-1")
+		text = support.build_flow(dues).decode("ISO-8859-1")
 		self.assertNotIn("FR_EmployerContact", text)
 		self.assertNotIn("FR_PhoneNumber", text)
 		self.assertNotIn("FR_Contract.EndContract.Date", text)
-		self.assertNotIn("FR_EmployeeComplement", text)
 
 	def test_no_empty_leaf_is_emitted(self):
-		dues = support.fictional_dues()
+		dues = support.official_example_dues()
 		dues.employer.phone_number = None
-		root = ET.fromstring(dpae.build_dpae_xml(dues))
+		root = ET.fromstring(support.build_flow(dues))
 		for element in root.iter():
 			if len(element) == 0:
 				self.assertTrue((element.text or "").strip(), f"empty leaf {element.tag}")
 
 	def test_missing_required_value_is_refused_not_invented(self):
-		dues = support.fictional_dues()
+		dues = support.official_example_dues()
 		dues.employee_groups[0].employee.nir = None
 		with self.assertRaises(dpae.DpaeValidationError) as raised:
-			dpae.build_dpae_xml(dues)
+			support.build_flow(dues)
 		self.assertIn("employee_groups[0].employee.nir", str(raised.exception))
+
+	def test_contract_type_is_not_rendered_as_a_guess(self):
+		# contract_type is a NAT/5491 control; the XML carries the supplied label
+		# only, so no invented type vocabulary can appear in the document.
+		dues = support.official_example_dues()
+		dues.employee_groups[0].contract.contract_type = "2"
+		text = support.build_flow(dues).decode("ISO-8859-1")
+		self.assertIn("<FR_Contract.Nature.Code>CDI</FR_Contract.Nature.Code>", text)
+		self.assertIn("<FR_Contract.HealthService.Text>387</FR_Contract.HealthService.Text>", text)
 
 
 class TestEncoding(unittest.TestCase):
 	def test_latin1_accents_survive(self):
-		dues = support.fictional_dues()
+		dues = support.official_example_dues()
 		dues.employer.street_designation = "44 rue des Églises"
-		dues.employer.town = "CAEN"
-		payload = dpae.build_dpae_xml(dues)
+		payload = support.build_flow(dues)
 		self.assertIn(b"\xc9", payload)  # É in ISO-8859-1
 		self.assertNotIn("É".encode(), payload)
 		root = ET.fromstring(payload)
@@ -225,31 +274,39 @@ class TestEncoding(unittest.TestCase):
 		self.assertIn("Églises", street[0].text)
 
 	def test_unencodable_value_is_reported_with_its_field(self):
-		dues = support.fictional_dues()
+		dues = support.official_example_dues()
 		dues.employee_groups[0].employee.surname = "钟"
 		with self.assertRaises(dpae.DpaeValidationError) as raised:
-			dpae.build_dpae_xml(dues)
+			support.build_flow(dues)
 		self.assertIn("employee_groups[0].employee.surname", str(raised.exception))
 
 
-class TestMultipleGroups(unittest.TestCase):
-	def test_one_employee_group_per_hire(self):
-		dues = support.fictional_dues()
-		second = support.fictional_dues().employee_groups[0]
+class TestSingleEmployeePerFlow(unittest.TestCase):
+	def _two_employees(self):
+		dues = support.official_example_dues()
+		second = support.official_example_dues().employee_groups[0]
 		second.employee.surname = "SECOND"
 		dues.employee_groups.append(second)
+		return dues
 
-		root = ET.fromstring(dpae.build_dpae_xml(dues))
+	def test_two_employees_are_refused_by_default(self):
+		with self.assertRaises(dpae.DpaeValidationError) as raised:
+			support.build_flow(self._two_employees())
+		self.assertIn("employee_groups", str(raised.exception))
+
+	def test_multi_hire_requires_an_explicit_opt_in(self):
+		payload = support.build_flow(self._two_employees(), allow_multiple_employees=True)
+		root = ET.fromstring(payload)
 		groups = root.findall("./FR_DuesGroup/FR_EmployeeGroup")
 		self.assertEqual(len(groups), 2)
 		surnames = [group.find("./FR_Employee/FR_EmployeeIdentity")[0].text for group in groups]
 		self.assertEqual(surnames, ["TEST", "SECOND"])
 
 	def test_empty_group_list_is_refused(self):
-		dues = support.fictional_dues()
+		dues = support.official_example_dues()
 		dues.employee_groups = []
 		with self.assertRaises(dpae.DpaeValidationError) as raised:
-			dpae.build_dpae_xml(dues)
+			support.build_flow(dues)
 		self.assertIn("employee_groups", str(raised.exception))
 
 

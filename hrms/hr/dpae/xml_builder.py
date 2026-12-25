@@ -11,11 +11,19 @@ unused declarations and change the document identity.
 
 No value is invented: a missing ``None``/blank field simply produces no element,
 and :func:`build_dpae_xml` refuses to render a declaration that local validation
-rejects.
+rejects. The only transformation applied to a supplied value is splitting a
+15-character NIR into its 13-character base and its 2-character key, so that the
+two documented elements receive the parts of the value the caller actually gave.
+
+``Contract.contract_type`` is a ``NAT/5491`` control consumed by validation (it
+drives the CTT exemption); it is deliberately not rendered, because the published
+example only shows a ``FR_Contract.Nature.Code`` label (``CDI``) and no type
+vocabulary — inventing one would be a fabricated vocabulary, not a reproduction.
 """
 
 from __future__ import annotations
 
+import datetime
 from contextlib import contextmanager
 from xml.sax.saxutils import escape, quoteattr
 
@@ -32,7 +40,7 @@ from .constants import (
 )
 from .errors import DpaeConfigError, DpaeValidationError, ValidationIssue
 from .models import DpaeDues
-from .validation import validate_dues
+from .validation import split_nir, validate_dues
 
 INDENT = "   "
 
@@ -107,14 +115,18 @@ def _write_employer(writer: _Writer, employer) -> None:
 
 
 def _write_employee(writer: _Writer, employee) -> None:
+	# A 15-character NIR carries its key; the two documented elements receive the
+	# two halves of the supplied value, and nothing is added when there is no key.
+	nir_base, nir_key = split_nir(employee.nir, employee.nir_key)
+
 	with writer.block("FR_Employee") as employee_writer:
 		with employee_writer.block("FR_EmployeeIdentity") as identity:
 			identity.leaf("rxpers:FR_PersonIdentity.Surname.Text", employee.surname)
 			identity.leaf("rxpers:FR_PersonIdentity.ChristianName.Text", employee.christian_name)
 			identity.leaf("rxpers:FR_PersonIdentity.Sex.Code", employee.sex_code)
 			with identity.block("rxpers:FR_NNI") as nni:
-				nni.leaf("rxpers:FR_NNI.NIR.Identifier", employee.nir)
-				nni.leaf("rxpers:FR_NNI.NIRKey.Text", employee.nir_key)
+				nni.leaf("rxpers:FR_NNI.NIR.Identifier", nir_base)
+				nni.leaf("rxpers:FR_NNI.NIRKey.Text", nir_key)
 			with identity.block("rxpers:FR_Birth") as birth:
 				birth.leaf("rxpers:FR_Birth.Date", employee.birth_date)
 				birth.leaf("rxpers:FR_Birth.Town.Text", employee.birth_town)
@@ -131,7 +143,14 @@ def _write_contract(writer: _Writer, contract) -> None:
 		contract_writer.leaf("FR_Contract.HealthService.Text", contract.health_service_code)
 
 
-def build_dpae_xml(dues: DpaeDues, mode: str = MODE_TEST) -> bytes:
+def build_dpae_xml(
+	dues: DpaeDues,
+	mode: str = MODE_TEST,
+	*,
+	declared_on: datetime.date | str | None = None,
+	enforce_hire_window: bool = True,
+	allow_multiple_employees: bool = False,
+) -> bytes:
 	"""Render ``dues`` as an ``FR_DUE_Upload`` document encoded in ISO-8859-1.
 
 	``mode`` defaults to ``"test"``. Passing ``"real"`` is the only way to emit
@@ -139,11 +158,21 @@ def build_dpae_xml(dues: DpaeDues, mode: str = MODE_TEST) -> bytes:
 	:class:`~hrms.hr.dpae.errors.DpaeConfigError`. A declaration with validation
 	issues raises :class:`~hrms.hr.dpae.errors.DpaeValidationError` and renders
 	nothing.
+
+	``declared_on``, ``enforce_hire_window`` and ``allow_multiple_employees`` are
+	forwarded to :func:`~hrms.hr.dpae.validation.validate_dues`: the hire-date
+	window is enforced by default, and a flow carries one employee unless
+	multi-hire is explicitly allowed.
 	"""
 
 	indicator = indicator_for_mode(mode)
 
-	issues = validate_dues(dues)
+	issues = validate_dues(
+		dues,
+		declared_on=declared_on,
+		enforce_hire_window=enforce_hire_window,
+		allow_multiple_employees=allow_multiple_employees,
+	)
 	if issues:
 		raise DpaeValidationError(issues)
 

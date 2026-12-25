@@ -1,10 +1,11 @@
 # License: GNU General Public License v3. See license.txt
 
-"""Local validation tests: every mandatory field is covered and named."""
+"""Local validation tests: every mandatory field, every NAT/5491 rule."""
 
 from __future__ import annotations
 
 import copy
+import datetime
 import unittest
 from typing import ClassVar
 
@@ -58,6 +59,11 @@ REQUIRED_FIELDS = [
 		f"{GROUP}.employee.birth_town",
 	),
 	(
+		"birth department",
+		lambda d: setattr(d.employee_groups[0].employee, "birth_department_code", None),
+		f"{GROUP}.employee.birth_department_code",
+	),
+	(
 		"contract start date",
 		lambda d: setattr(d.employee_groups[0].contract, "start_date", None),
 		f"{GROUP}.contract.start_date",
@@ -66,6 +72,11 @@ REQUIRED_FIELDS = [
 		"contract start time",
 		lambda d: setattr(d.employee_groups[0].contract, "start_time", None),
 		f"{GROUP}.contract.start_time",
+	),
+	(
+		"contract type",
+		lambda d: setattr(d.employee_groups[0].contract, "contract_type", None),
+		f"{GROUP}.contract.contract_type",
 	),
 	(
 		"contract nature",
@@ -80,22 +91,30 @@ REQUIRED_FIELDS = [
 ]
 
 
-def _issues(mutation):
-	dues = copy.deepcopy(support.fictional_dues())
+def _dues():
+	return copy.deepcopy(support.official_example_dues())
+
+
+def _issues(mutation, **kwargs):
+	dues = _dues()
 	mutation(dues)
-	return dpae.validate_dues(dues)
+	return support.issues_of(dues, **kwargs)
+
+
+def _fields(issues):
+	return [issue.field for issue in issues]
 
 
 class TestRequiredFields(unittest.TestCase):
 	def test_reference_declaration_is_clean(self):
-		self.assertEqual(dpae.validate_dues(support.fictional_dues()), [])
+		self.assertEqual(support.issues_of(_dues()), [])
 
 	def test_each_mandatory_field_is_reported(self):
 		for label, mutation, field in REQUIRED_FIELDS:
 			with self.subTest(label=label):
 				issues = _issues(mutation)
 				self.assertTrue(issues, f"{label} was accepted while missing")
-				self.assertIn(field, [issue.field for issue in issues])
+				self.assertIn(field, _fields(issues))
 				message = next(issue.message for issue in issues if issue.field == field)
 				self.assertTrue(message.strip())
 
@@ -106,6 +125,9 @@ class TestRequiredFields(unittest.TestCase):
 		issues = _issues(lambda d: setattr(d.employee_groups[0].employee, "nir", None))
 		self.assertTrue(any("NIR" in issue.message for issue in issues))
 
+		issues = _issues(lambda d: setattr(d.employee_groups[0].employee, "birth_department_code", None))
+		self.assertTrue(any("birth department" in issue.message for issue in issues))
+
 	def test_all_errors_are_collected_at_once(self):
 		def wipe(dues):
 			dues.employer.siret = None
@@ -113,9 +135,8 @@ class TestRequiredFields(unittest.TestCase):
 			dues.employee_groups[0].employee.nir = None
 			dues.employee_groups[0].contract.start_time = None
 
-		fields = {issue.field for issue in _issues(wipe)}
 		self.assertEqual(
-			fields,
+			set(_fields(_issues(wipe))),
 			{
 				"employer.siret",
 				"employer.ape_code",
@@ -126,17 +147,18 @@ class TestRequiredFields(unittest.TestCase):
 
 
 class TestInvalidFormats(unittest.TestCase):
-	CASES: ClassVar[list] = [
-		("siret", "1234567890123", "employer.siret", "14 digits"),
-		("siret", "9999999999999A", "employer.siret", "14 digits"),
-		("ape_code", "8110z", "employer.ape_code", "uppercase"),
-		("ape_code", "811Z", "employer.ape_code", "uppercase"),
-		("urssaf_code", "25", "employer.urssaf_code", "3 digits"),
-		("postal_code", "1400", "employer.postal_code", "5 digits"),
+	EMPLOYER_CASES: ClassVar[list] = [
+		("siret", "1234567890123", "14 digits"),
+		("siret", "9999999999999A", "14 digits"),
+		("ape_code", "8110z", "uppercase"),
+		("ape_code", "811Z", "uppercase"),
+		("urssaf_code", "25", "3 digits"),
+		("postal_code", "1400", "5 digits"),
 	]
 
 	def test_employer_formats(self):
-		for name, value, field, fragment in self.CASES:
+		for name, value, fragment in self.EMPLOYER_CASES:
+			field = f"employer.{name}"
 			with self.subTest(field=field, value=value):
 				issues = _issues(lambda d, n=name, v=value: setattr(d.employer, n, v))
 				matching = [issue for issue in issues if issue.field == field]
@@ -144,12 +166,14 @@ class TestInvalidFormats(unittest.TestCase):
 				self.assertIn(fragment, matching[0].message)
 
 	EMPLOYEE_CASES: ClassVar[list] = [
-		("nir", "1234", f"{GROUP}.employee.nir", "13 digits"),
-		("nir", "10000000000000", f"{GROUP}.employee.nir", "13 digits"),
+		("nir", "1234", f"{GROUP}.employee.nir", "NIR length"),
+		("nir", "10000000000000", f"{GROUP}.employee.nir", "NIR length"),
+		("nir", "1000000000000A", f"{GROUP}.employee.nir", "NIR length"),
 		("nir_key", "9", f"{GROUP}.employee.nir_key", "2 digits"),
 		("sex_code", "3", f"{GROUP}.employee.sex_code", "1 or 2"),
-		("birth_date", "1970-13-01", f"{GROUP}.employee.birth_date", "YYYY-MM-DD"),
+		("birth_date", "1970-13-01", f"{GROUP}.employee.birth_date", "calendar"),
 		("birth_date", "01/01/1970", f"{GROUP}.employee.birth_date", "YYYY-MM-DD"),
+		("birth_date", "19700101", f"{GROUP}.employee.birth_date", "YYYY-MM-DD"),
 		("birth_department_code", "7", f"{GROUP}.employee.birth_department_code", "department code"),
 	]
 
@@ -163,13 +187,13 @@ class TestInvalidFormats(unittest.TestCase):
 
 	CONTRACT_CASES: ClassVar[list] = [
 		("start_date", "17/07/2015", f"{GROUP}.contract.start_date", "YYYY-MM-DD"),
-		("start_date", "2015-02-30", f"{GROUP}.contract.start_date", "YYYY-MM-DD"),
+		("start_date", "2015-02-30", f"{GROUP}.contract.start_date", "calendar"),
 		("start_time", "12h30", f"{GROUP}.contract.start_time", "HH:MM"),
 		("start_time", "25:00:00", f"{GROUP}.contract.start_time", "out of range"),
 		("start_time", "12:75", f"{GROUP}.contract.start_time", "out of range"),
 		("nature_code", "CD I", f"{GROUP}.contract.nature_code", "spaces"),
 		("health_service_code", "3A7", f"{GROUP}.contract.health_service_code", "numeric"),
-		("end_date", "2015-09-31", f"{GROUP}.contract.end_date", "YYYY-MM-DD"),
+		("end_date", "2015-09-31", f"{GROUP}.contract.end_date", "calendar"),
 	]
 
 	def test_contract_formats(self):
@@ -188,11 +212,171 @@ class TestInvalidFormats(unittest.TestCase):
 		def variants(dues):
 			dues.employee_groups[0].contract.start_time = "12:30"
 			dues.employee_groups[0].employee.birth_department_code = "2A"
-			dues.employee_groups[0].contract.health_service_code = "387"
 
-		dues = copy.deepcopy(support.fictional_dues())
+		dues = _dues()
 		variants(dues)
-		self.assertEqual(dpae.validate_dues(dues), [])
+		self.assertEqual(support.issues_of(dues), [])
+
+
+class TestNirRules(unittest.TestCase):
+	"""NAT/5491: 13 characters, or 15 with the key, including 2A/2B."""
+
+	def _employee(self, nir, nir_key=None):
+		dues = _dues()
+		dues.employee_groups[0].employee.nir = nir
+		dues.employee_groups[0].employee.nir_key = nir_key
+		return dues
+
+	def test_thirteen_character_nir_with_separate_key(self):
+		self.assertEqual(support.issues_of(self._employee("1000000000000", "99")), [])
+
+	def test_fifteen_character_nir_carries_its_key(self):
+		self.assertEqual(support.issues_of(self._employee("100000000000099")), [])
+
+	def test_fifteen_character_nir_tolerates_a_redundant_matching_key(self):
+		self.assertEqual(support.issues_of(self._employee("100000000000099", "99")), [])
+
+	def test_corse_departments_are_accepted(self):
+		for nir in ("170012A001001", "270012B001001"):
+			with self.subTest(nir=nir):
+				self.assertEqual(support.issues_of(self._employee(nir, "99")), [])
+
+	def test_thirteen_character_nir_requires_a_key(self):
+		fields = _fields(support.issues_of(self._employee("1000000000000", None)))
+		self.assertIn(f"{GROUP}.employee.nir_key", fields)
+
+	def test_wrong_key_for_a_fifteen_character_nir_is_refused(self):
+		fields = _fields(support.issues_of(self._employee("100000000000099", "01")))
+		self.assertIn(f"{GROUP}.employee.nir_key", fields)
+
+	def test_non_numeric_key_inside_a_fifteen_character_nir_is_refused(self):
+		issues = support.issues_of(self._employee("1000000000000AB", None))
+		self.assertIn(f"{GROUP}.employee.nir", _fields(issues))
+
+	def test_sex_digit_must_be_one_or_two(self):
+		issues = support.issues_of(self._employee("900000000000099", None))
+		self.assertTrue(any("NIR structure" in issue.message for issue in issues))
+
+
+class TestContractTypeRules(unittest.TestCase):
+	"""NAT/5491: contract types are 1 (CDI), 2 (CDD) and 3 (CTT)."""
+
+	def _contract(self, **values):
+		dues = _dues()
+		for name, value in values.items():
+			setattr(dues.employee_groups[0].contract, name, value)
+		return dues
+
+	def test_the_three_documented_types_are_accepted(self):
+		for contract_type in ("1", "2", "3"):
+			with self.subTest(contract_type=contract_type):
+				self.assertEqual(support.issues_of(self._contract(contract_type=contract_type)), [])
+
+	def test_unknown_contract_type_is_refused(self):
+		for contract_type in ("4", "0", "CDI", "01", " 1", ""):
+			with self.subTest(contract_type=contract_type):
+				issues = support.issues_of(self._contract(contract_type=contract_type))
+				matching = [i for i in issues if i.field == f"{GROUP}.contract.contract_type"]
+				self.assertTrue(matching, f"contract_type accepted {contract_type!r}")
+
+	def test_the_message_names_the_three_types(self):
+		issues = support.issues_of(self._contract(contract_type="4"))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.contract.contract_type")
+		self.assertIn("1 CDI", message)
+		self.assertIn("2 CDD", message)
+		self.assertIn("3 CTT", message)
+
+
+class TestHealthServiceRules(unittest.TestCase):
+	"""NAT/5491: the occupational health service is mandatory, except for a CTT."""
+
+	def _contract(self, **values):
+		dues = _dues()
+		for name, value in values.items():
+			setattr(dues.employee_groups[0].contract, name, value)
+		return dues
+
+	def test_missing_health_service_is_refused_for_cdi_and_cdd(self):
+		for contract_type in ("1", "2"):
+			with self.subTest(contract_type=contract_type):
+				fields = _fields(
+					support.issues_of(self._contract(contract_type=contract_type, health_service_code=None))
+				)
+				self.assertIn(f"{GROUP}.contract.health_service_code", fields)
+
+	def test_missing_health_service_is_allowed_for_a_ctt(self):
+		self.assertEqual(support.issues_of(self._contract(contract_type="3", health_service_code=None)), [])
+
+	def test_a_supplied_health_service_stays_validated_for_a_ctt(self):
+		issues = support.issues_of(self._contract(contract_type="3", health_service_code="3A7"))
+		self.assertIn(f"{GROUP}.contract.health_service_code", _fields(issues))
+
+
+class TestHireWindow(unittest.TestCase):
+	"""NAT/5491: the hire date sits in the documented registration window."""
+
+	def _dues_for(self, start_date):
+		dues = _dues()
+		dues.employee_groups[0].contract.start_date = start_date
+		return dues
+
+	def test_the_official_example_is_inside_the_window(self):
+		# Hire on 2015-07-17, filed on 2015-07-10: 7 days, inside the window.
+		self.assertEqual(support.issues_of(_dues()), [])
+
+	def test_a_hire_before_the_declaration_is_refused(self):
+		issues = support.issues_of(self._dues_for("2015-07-09"))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.contract.start_date")
+		self.assertIn("before the declaration date", message)
+
+	def test_the_window_upper_bound_is_accepted(self):
+		reference = support.OFFICIAL_REFERENCE
+		last_day = (reference + datetime.timedelta(days=dpae.HIRE_WINDOW_DAYS)).isoformat()
+		self.assertEqual(support.issues_of(self._dues_for(last_day)), [])
+
+	def test_beyond_the_window_is_refused(self):
+		reference = support.OFFICIAL_REFERENCE
+		too_late = (reference + datetime.timedelta(days=dpae.HIRE_WINDOW_DAYS + 1)).isoformat()
+		issues = support.issues_of(self._dues_for(too_late))
+		message = next(i.message for i in issues if i.field == f"{GROUP}.contract.start_date")
+		self.assertIn(f"{dpae.HIRE_WINDOW_DAYS}-day", message)
+
+	def test_the_default_reference_date_is_today(self):
+		# The 2015 example is outside the window of any later declaration date: the
+		# default call must reject it without any injected reference date.
+		issues = dpae.validate_dues(_dues())
+		self.assertIn(f"{GROUP}.contract.start_date", _fields(issues))
+
+	def test_the_window_can_be_replayed_from_an_iso_string(self):
+		self.assertEqual(dpae.validate_dues(_dues(), declared_on="2015-07-10"), [])
+
+	def test_turning_the_window_off_is_explicit_only(self):
+		self.assertEqual(support.issues_of(self._dues_for("2015-01-01"), enforce_hire_window=False), [])
+
+	def test_an_invalid_reference_date_is_a_caller_error(self):
+		with self.assertRaises(dpae.DpaeConfigError):
+			dpae.validate_dues(_dues(), declared_on="10/07/2015")
+
+
+class TestSingleEmployeePerFlow(unittest.TestCase):
+	def _two(self):
+		dues = _dues()
+		second = copy.deepcopy(dues.employee_groups[0])
+		second.employee.surname = "SECOND"
+		dues.employee_groups.append(second)
+		return dues
+
+	def test_two_employees_are_refused_by_default(self):
+		fields = _fields(support.issues_of(self._two()))
+		self.assertIn("employee_groups", fields)
+
+	def test_multi_hire_needs_an_explicit_decision(self):
+		self.assertEqual(support.issues_of(self._two(), allow_multiple_employees=True), [])
+
+	def test_an_empty_flow_is_refused(self):
+		dues = _dues()
+		dues.employee_groups = []
+		self.assertIn("employee_groups", _fields(support.issues_of(dues)))
 
 
 class TestStructuralAndEncodingIssues(unittest.TestCase):
@@ -200,30 +384,29 @@ class TestStructuralAndEncodingIssues(unittest.TestCase):
 		self.assertEqual([issue.field for issue in dpae.validate_dues(None)], ["dues"])
 
 	def test_missing_blocks(self):
-		dues = support.fictional_dues()
+		dues = _dues()
 		dues.employer = None
 		dues.employee_groups[0].employee = None
-		fields = {issue.field for issue in dpae.validate_dues(dues)}
+		fields = set(_fields(support.issues_of(dues)))
 		self.assertIn("employer", fields)
 		self.assertIn(f"{GROUP}.employee", fields)
 
 	def test_missing_contract(self):
-		dues = support.fictional_dues()
+		dues = _dues()
 		dues.employee_groups[0].contract = None
-		fields = {issue.field for issue in dpae.validate_dues(dues)}
-		self.assertIn(f"{GROUP}.contract", fields)
+		self.assertIn(f"{GROUP}.contract", set(_fields(support.issues_of(dues))))
 
 	def test_unencodable_value_names_the_field(self):
 		issues = _issues(lambda d: setattr(d.employer, "town", "東京"))
-		self.assertIn("employer.town", [issue.field for issue in issues])
+		self.assertIn("employer.town", _fields(issues))
 		self.assertTrue(any("ISO-8859-1" in issue.message for issue in issues))
 
 	def test_validation_error_carries_every_issue(self):
-		dues = support.fictional_dues()
+		dues = _dues()
 		dues.employer.siret = None
 		dues.employer.town = None
 		try:
-			dpae.build_dpae_xml(dues)
+			support.build_flow(dues)
 		except dpae.DpaeValidationError as error:
 			self.assertEqual(len(error.issues), 2)
 			self.assertEqual({issue.field for issue in error.issues}, {"employer.siret", "employer.town"})
