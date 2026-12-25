@@ -23,7 +23,11 @@ What the double does and does not do:
   network. ``frappe.db``, ``frappe.throw``, ``frappe.only_for``,
   ``frappe.has_permission``, ``frappe.new_doc``, ``frappe.get_doc`` and
   ``frappe.logger`` are the only Frappe surfaces the controllers may use; an
-  attribute outside that set fails loudly instead of being tolerated;
+  attribute outside that set fails loudly instead of being tolerated. The
+  ``frappe.db`` double also carries ``savepoint`` and ``rollback(save_point=)``,
+  with the semantics Frappe gives them: a snapshot of the tables is taken and a
+  rollback restores it, so a workflow that rolls its own work back can be proven
+  offline instead of trusted;
 * it mirrors the Frappe ``Password`` storage: the row keeps the masked
   placeholder (``*****``) and the value goes to a ``__Auth``-like side table that
   only ``Document.get_password`` reads. A controller that prints, copies or
@@ -277,6 +281,31 @@ class FakeDB:
 			row[field] = value
 		return row
 
+	def savepoint(self, save_point):
+		"""``frappe.db.savepoint``: remember the tables under ``save_point``.
+
+		Frappe writes an SQL savepoint; the double keeps a copy of every table,
+		which is enough to restore exactly what the rollback would undo.
+		"""
+
+		self.store.savepoints[save_point] = {
+			doctype: {name: dict(row) for name, row in rows.items()}
+			for doctype, rows in self.store.tables.items()
+		}
+
+	def rollback(self, *, save_point=None):
+		"""``frappe.db.rollback(save_point=...)``: restore the tables of that savepoint."""
+
+		if save_point is None:
+			return
+		snapshot = self.store.savepoints.pop(save_point, None)
+		if snapshot is None:
+			return
+		self.store.tables = {
+			doctype: {name: dict(row) for name, row in rows.items()}
+			for doctype, rows in snapshot.items()
+		}
+
 
 class Document:
 	"""Base class standing in for ``frappe.model.document.Document``."""
@@ -369,6 +398,8 @@ class Store:
 		self._series = {}
 		self._seed_tables = {}
 		self._seed_auth = {}
+		#: Table snapshots the ``frappe.db.savepoint`` double keeps, by name.
+		self.savepoints = {}
 		self.db = FakeDB(self)
 
 	def meta_for(self, doctype) -> dict:
@@ -507,6 +538,7 @@ class Store:
 		self.custom_field_calls.clear()
 		self.session_roles = {"HR Manager"}
 		self._series = {}
+		self.savepoints.clear()
 
 	# -- frappe entry points -------------------------------------------------
 	def create_custom_fields(self, fields, ignore_validate=False, **kwargs):

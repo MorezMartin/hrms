@@ -32,6 +32,18 @@ way.
 ``WithdrawalTest`` is the other half of the aggregate: a ``Declared`` sheet that
 loses a declaration is no longer fully covered, so it is put back to ``Draft``
 instead of keeping an orphan ``Declared``.
+
+The aggregate has three rules of its own, covered next: an ``EmptySheetTest``
+refuses ``Declared`` on a sheet without any line and withdraws one that carries
+it, ``PromotionPermissionTest`` and the permission cases of ``WithdrawalTest``
+gate both transitions on :data:`hrms.hr.doctype.dpae.dpae.AGGREGATE_ROLES` and
+the ``write`` permission of the sheet, and ``AutomaticPromotionTest`` proves that
+a confirmation promotes its sheet in the same server workflow — atomically, since
+a refused promotion rolls the confirmation back. ``AggregateGateRedControlTest``
+executes the ``line_status`` and ``dpae`` modules of ``c2c3efe`` under the same
+double and shows the three probes fail there: the empty sheet is accepted, the
+confirmation leaves the sheet ``Draft``, and a ``Sales User`` withdraws without a
+permission.
 """
 
 from __future__ import annotations
@@ -69,6 +81,9 @@ BASE_COMMIT = "e94ebb611a0e715c74e1918e21a2c0f76546a0b2"
 INTERRUPTED_COMMIT = "8d93ad679480af56cbad07002862bf152f796f3e"
 #: The commit before the declared-content guard: a ``Déclaré`` still moved there.
 PRE_INTEGRITY_COMMIT = "00c6154b986c8df6abe3dd03caad5afdcfd07f08"
+#: The commit of this package before the aggregate gate: empty sheets passed, the
+#: confirmation did not promote, and a withdrawal needed no permission.
+PRE_AGGREGATE_COMMIT = "c2c3efe79eeebb737c3080849758681dcb934860"
 
 #: A second line of ``TIMESHEET``, so a sheet can be partially covered.
 SECOND_DETAIL = "dpae-line-0003"
@@ -190,6 +205,25 @@ class LineStatusTestCase(unittest.TestCase):
 
 		self.store.doctype_classes[harness.DPAE_DOCTYPE].on_trash(doc)
 		del self.store.tables[harness.DPAE_DOCTYPE][doc.name]
+
+	def refuse_timesheet_write(self):
+		"""Make ``frappe.has_permission`` refuse the write on a ``Timesheet``.
+
+		The double grants it to every HR role, so the document-level gate of the
+		aggregate transitions cannot be observed without denying that one
+		permission explicitly.
+		"""
+
+		frappe = sys.modules["frappe"]
+		original = frappe.has_permission
+
+		def refusing(doctype, ptype="read", doc=None, throw=False, **kwargs):
+			if doctype == "Timesheet" and ptype == "write":
+				raise harness.PermissionError(f"no {ptype} permission on {doctype}")
+			return original(doctype, ptype, doc=doc, throw=throw, **kwargs)
+
+		frappe.has_permission = refusing
+		self.addCleanup(setattr, frappe, "has_permission", original)
 
 
 class FieldSchemaTest(LineStatusTestCase):
@@ -414,10 +448,13 @@ class SyncTest(LineStatusTestCase):
 		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_the_projection_writes_the_line_not_the_sheet(self):
+		"""A declaration save projects on its line and never rewrites the sheet."""
+
 		doc = self.validated()
 		before = dict(self.sheet())
-		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		doc.save()
 		self.assertEqual(self.sheet(), before)
+		self.assertEqual(self.stored_line_status(), "Draft")
 
 	def test_the_sync_is_not_reachable_from_a_client(self):
 		for name in dir(self.line_status):
@@ -802,6 +839,240 @@ class WithdrawalTest(LineStatusTestCase):
 				result = self.controller.withdraw_timesheet_declared_status(harness.TIMESHEET)
 				self.assertEqual(result, status)
 				self.assertEqual(self.sheet()["status"], status)
+
+	def test_a_sales_user_cannot_withdraw(self):
+		"""Withdrawing moves a ``Timesheet``: a sales role has no business there."""
+
+		self.declared_sheet()
+		self.store.session_roles = {"Sales User"}
+		with self.assertRaises(harness.PermissionError):
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			)
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertEqual(self.stored_line_status(), "Declared")
+
+	def test_an_accounts_user_cannot_withdraw(self):
+		self.declared_sheet()
+		self.store.session_roles = {"Accounts User"}
+		with self.assertRaises(harness.PermissionError):
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			)
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_the_write_permission_is_checked_before_the_withdrawal(self):
+		self.declared_sheet()
+		self.refuse_timesheet_write()
+		with self.assertRaises(harness.PermissionError):
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			)
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertEqual(self.stored_line_status(), "Declared")
+
+	def test_an_hr_user_may_withdraw(self):
+		self.declared_sheet()
+		self.store.session_roles = {"HR User"}
+		self.assertEqual(
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			),
+			"Draft",
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_a_system_manager_may_withdraw(self):
+		self.declared_sheet()
+		self.store.session_roles = {"System Manager"}
+		self.assertEqual(
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			),
+			"Draft",
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+
+class EmptySheetTest(LineStatusTestCase):
+	"""An empty sheet is not covered: no line, no proof, no ``Declared``."""
+
+	def empty_sheet(self, name=harness.TIMESHEET):
+		"""Drop every line of ``name``: the sheet proves nothing any more."""
+
+		for detail, row in list(self.store.tables["Timesheet Detail"].items()):
+			if row.get("parent") == name:
+				del self.store.tables["Timesheet Detail"][detail]
+		return name
+
+	def test_a_declared_empty_sheet_is_refused_at_validation(self):
+		with self.assertRaises(harness.ValidationError) as raised:
+			self.line_status.reconcile_timesheet_detail_statuses(
+				harness._dict(time_logs=[], status="Declared")
+			)
+		self.assertIn("ligne", str(raised.exception))
+
+	def test_an_empty_sheet_is_never_promoted(self):
+		self.empty_sheet()
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_an_empty_declared_sheet_is_withdrawn(self):
+		"""The aggregate it kept cannot be justified any more: it is taken back."""
+
+		self.empty_sheet()
+		self.parent_status("Declared")
+		self.assertEqual(
+			self.controller.withdraw_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_withdrawal_of_an_empty_sheet_touches_no_other_sheet(self):
+		self.empty_sheet()
+		self.parent_status("Declared")
+		self.controller.withdraw_timesheet_declared_status(harness.TIMESHEET)
+		self.assertEqual(sorted(self.store.tables["Timesheet Detail"]), [harness.OTHER_DETAIL])
+		self.assertEqual(
+			self.store.tables["Timesheet"][harness.OTHER_TIMESHEET]["status"], "Draft"
+		)
+
+	def test_a_line_makes_the_sheet_coverable_again(self):
+		"""The rule is about the lines, not about a flag: one proven line is enough."""
+
+		self.empty_sheet()
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.add_line()
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Draft"
+		)
+		self.declare(SECOND_DETAIL)
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+
+
+class PromotionPermissionTest(LineStatusTestCase):
+	"""Promoting moves the same ``Timesheet``: the reach of the roles is exact."""
+
+	def proven_sheet(self):
+		"""A sheet whose only line carries a ``Déclaré`` declaration, not promoted."""
+
+		self.declare()
+		self.assertEqual(self.sheet()["status"], "Draft")
+		return harness.TIMESHEET
+
+	def test_an_hr_user_may_promote(self):
+		self.proven_sheet()
+		self.store.session_roles = {"HR User"}
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_a_system_manager_may_promote(self):
+		self.proven_sheet()
+		self.store.session_roles = {"System Manager"}
+		self.assertEqual(
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET), "Declared"
+		)
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_an_accounts_user_cannot_promote(self):
+		self.proven_sheet()
+		self.store.session_roles = {"Accounts User"}
+		with self.assertRaises(harness.PermissionError):
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_an_employee_cannot_promote(self):
+		self.proven_sheet()
+		self.store.session_roles = {"Employee"}
+		with self.assertRaises(harness.PermissionError):
+			self.controller.sync_timesheet_declared_status(harness.TIMESHEET)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_aggregate_roles_cover_both_transitions(self):
+		"""One tuple gates promotion and withdrawal: they cannot drift apart."""
+
+		source = source_of(CONTROLLER_PATH)
+		self.assertIn('AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")', source)
+		self.assertEqual(
+			self.controller.AGGREGATE_ROLES, ("HR User", "HR Manager", "System Manager")
+		)
+
+
+class AutomaticPromotionTest(LineStatusTestCase):
+	"""A confirmation carries the aggregate in the same server workflow."""
+
+	def test_a_single_line_confirmation_declares_its_sheet(self):
+		"""The probe: ``Déclaré`` on the DPAE, ``Declared`` on the line and the sheet."""
+
+		doc = self.complete()
+		self.assertEqual(self.sheet()["status"], "Draft")
+		doc.status = "Validé"
+		doc.save()
+		self.assertEqual(self.stored_line_status(), "Draft")
+
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+
+		self.assertEqual(self.stored_line_status(), "Declared")
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_a_partial_sheet_stays_draft_after_a_confirmation(self):
+		self.add_line()
+		self.confirmed()
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_a_billed_sheet_is_not_promoted_by_a_confirmation(self):
+		doc = self.complete()
+		doc.status = "Validé"
+		doc.save()
+		self.parent_status("Billed")
+		self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.sheet()["status"], "Billed")
+
+	def test_a_refused_promotion_rolls_the_confirmation_back(self):
+		"""Atomicity: no ``Déclaré`` declaration without the ``Declared`` sheet."""
+
+		doc = self.validated()
+		self.refuse_timesheet_write()
+		with self.assertRaises(harness.PermissionError):
+			self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		self.assertEqual(self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Validé")
+		self.assertEqual(self.stored_line_status(), "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_rollback_leaves_no_confirmed_declaration_at_all(self):
+		doc = self.validated()
+		self.refuse_timesheet_write()
+		with self.assertRaises(harness.PermissionError):
+			self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		statuses = [
+			row.get("status") for row in self.store.tables[harness.DPAE_DOCTYPE].values()
+		]
+		self.assertEqual(statuses, ["Validé"])
+
+	def test_a_confirmation_after_the_refusal_still_promotes(self):
+		"""The rollback leaves the declaration usable: nothing was half-stored."""
+
+		doc = self.validated()
+		self.refuse_timesheet_write()
+		with self.assertRaises(harness.PermissionError):
+			self.controller.confirm_declaration(doc, self.controller.DECLARATION_CONFIRMATION)
+		# The gate that refused the promotion is gone with the patched call: a
+		# second confirmation starts from the intact ``Validé`` row.
+		sys.modules["frappe"].has_permission = self.store.has_permission
+		reloaded = self.store.get_doc(harness.DPAE_DOCTYPE, doc.name)
+		self.assertEqual(reloaded.status, "Validé")
+		self.assertEqual(
+			self.controller.confirm_declaration(reloaded, self.controller.DECLARATION_CONFIRMATION),
+			"Déclaré",
+		)
+		self.assertEqual(self.sheet()["status"], "Declared")
 
 
 class DeclaredIntegrityTest(LineStatusTestCase):
@@ -1350,6 +1621,117 @@ class DeclaredIntegrityRedControlTest(LineStatusTestCase):
 		moved.save()
 
 		self.assertEqual(self.stored_line_status(target), "Declared")
+
+
+class AggregateGateRedControlTest(LineStatusTestCase):
+	"""The aggregate gate is new: at ``c2c3efe`` all three probes failed.
+
+	The architect probes found an empty sheet accepted as ``Declared``, a
+	confirmation that left its sheet ``Draft`` while the declaration said
+	``Déclaré``, and a withdrawal a ``Sales User`` performed without any
+	permission. The two modules of that commit are executed here, from the commit
+	itself and under the same double, so this is the shipped behaviour and not a
+	re-reading of the sources.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.base_line_status = cls.load_module(
+			"line_status_pre_aggregate_under_test",
+			cls.source_at("hrms/hr/doctype/dpae/line_status.py"),
+			LINE_STATUS_PATH,
+		)
+		cls.base_controller = cls.load_module(
+			"dpae_pre_aggregate_under_test",
+			cls.source_at("hrms/hr/doctype/dpae/dpae.py"),
+			CONTROLLER_PATH,
+		)
+
+	@classmethod
+	def source_at(cls, path):
+		result = subprocess.run(
+			["git", "-C", REPO_ROOT, "show", f"{PRE_AGGREGATE_COMMIT}:{path}"],
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=60,
+		)
+		if result.returncode != 0:
+			raise unittest.SkipTest(
+				f"cannot read {path} at {PRE_AGGREGATE_COMMIT}: {result.stderr.strip()}"
+			)
+		return result.stdout
+
+	@classmethod
+	def load_module(cls, name, source, path):
+		module = types.ModuleType(name)
+		module.__file__ = path
+		exec(compile(source, module.__file__, "exec"), module.__dict__)
+		return module
+
+	def use_controller(self, controller_class):
+		original = self.store.doctype_classes[harness.DPAE_DOCTYPE]
+		self.store.doctype_classes[harness.DPAE_DOCTYPE] = controller_class
+		self.addCleanup(
+			self.store.doctype_classes.__setitem__, harness.DPAE_DOCTYPE, original
+		)
+
+	def test_the_base_accepted_a_declared_empty_sheet(self):
+		self.base_line_status.reconcile_timesheet_detail_statuses(
+			harness._dict(time_logs=[], status="Declared")
+		)
+		with self.assertRaises(harness.ValidationError):
+			self.line_status.reconcile_timesheet_detail_statuses(
+				harness._dict(time_logs=[], status="Declared")
+			)
+
+	def test_the_base_confirmation_left_the_sheet_draft(self):
+		"""The probe: ``Déclaré`` on the DPAE, ``Declared`` on the line, ``Draft`` above."""
+
+		self.use_controller(self.base_controller.DPAE)
+		doc = harness.complete_declaration(self.store)
+		doc.status = "Validé"
+		doc.save()
+		self.base_controller.confirm_declaration(
+			doc, self.base_controller.DECLARATION_CONFIRMATION
+		)
+		self.assertEqual(
+			self.store.tables[harness.DPAE_DOCTYPE][doc.name]["status"], "Déclaré"
+		)
+		self.assertEqual(self.stored_line_status(), "Declared")
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_base_withdrawal_needed_no_permission(self):
+		self.declare()
+		self.parent_status("Declared")
+		self.store.session_roles = {"Sales User"}
+		self.assertEqual(
+			self.base_controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			),
+			"Draft",
+		)
+		self.assertEqual(self.sheet()["status"], "Draft")
+
+	def test_the_base_left_an_empty_declared_sheet_declared(self):
+		self.store.tables["Timesheet Detail"].pop(harness.DETAIL)
+		self.parent_status("Declared")
+		self.assertEqual(
+			self.base_controller.withdraw_timesheet_declared_status(harness.TIMESHEET),
+			"Declared",
+		)
+		self.assertEqual(self.sheet()["status"], "Declared")
+
+	def test_the_corrected_controller_refuses_that_role(self):
+		self.declare()
+		self.parent_status("Declared")
+		self.store.session_roles = {"Sales User"}
+		with self.assertRaises(harness.PermissionError):
+			self.controller.withdraw_timesheet_declared_status(
+				harness.TIMESHEET, undeclared_details=(harness.DETAIL,)
+			)
+		self.assertEqual(self.sheet()["status"], "Declared")
+		self.assertEqual(self.stored_line_status(), "Declared")
 
 
 if __name__ == "__main__":

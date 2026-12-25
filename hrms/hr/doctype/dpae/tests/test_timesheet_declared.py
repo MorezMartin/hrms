@@ -407,10 +407,8 @@ class DeclarationConfirmationTest(DeclaredTransitionTestCase):
 			CONTROLLER.get_declarations([harness.DETAIL]),
 			{harness.DETAIL: {"dpae": doc.name, "status": "Déclaré"}},
 		)
-		# The confirmation does not touch the timesheet: the transition does, and
-		# only once every line is declared.
-		self.assertEqual(self.timesheet_status(), "Draft")
-		self.assertEqual(CONTROLLER.sync_timesheet_declared_status(harness.TIMESHEET), "Declared")
+		# The confirmation carries the aggregate in the same server workflow: a
+		# sheet whose every line is declared is ``Declared`` without a second call.
 		self.assertEqual(self.timesheet_status(), "Declared")
 
 

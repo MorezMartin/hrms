@@ -30,6 +30,12 @@ the ``Timesheet`` validate hook rewrites whatever a payload pushed — in memory
 before the sheet is stored — so a saved grid cannot carry a ``Declared`` its
 declaration does not prove.
 
+An empty sheet is **not covered**: it carries no line, so no declaration can
+prove anything about it. ``Declared`` is therefore refused on it at validation
+(:func:`reconcile_timesheet_detail_statuses`) and never granted by promotion,
+while :func:`uncovered_lines` reports it as uncovered so a withdrawal pulls it
+back to ``Draft`` instead of leaving an aggregate nobody can open.
+
 The field itself is installed by the ordinary HRMS path — it is returned by
 :func:`hrms.setup.get_custom_fields` and the ``v16_0`` patch of the same name
 creates it on existing sites — without touching ERPNext and without a network
@@ -254,14 +260,12 @@ def reset_detail_status(detail_name) -> str | None:
 	return expected
 
 
-def uncovered_lines(timesheet, undeclared_details=()) -> list[str]:
-	"""The lines of ``timesheet`` a ``Déclaré`` declaration does not prove.
+def sheet_lines(timesheet) -> list[str]:
+	"""The ``Timesheet Detail`` names ``timesheet`` carries, in table order.
 
-	Read from the declarations themselves, never from the line field: the field
-	is derived, so a value a client pushed into a grid payload proves nothing.
-	``undeclared_details`` lists lines whose declaration is leaving — a removal
-	or a move this function is called from, where the row still exists in the
-	table and would otherwise look covered.
+	An empty sheet returns ``[]``: that is the whole point of the helper, since a
+	sheet without a line is not covered by anything and no aggregate can be
+	proven about it.
 	"""
 
 	if not timesheet:
@@ -275,7 +279,29 @@ def uncovered_lines(timesheet, undeclared_details=()) -> list[str]:
 		)
 		or []
 	)
-	names = [row.get("name") for row in rows if row.get("name")]
+	return [row.get("name") for row in rows if row.get("name")]
+
+
+def uncovered_lines(timesheet, undeclared_details=(), lines=None) -> list[str]:
+	"""The lines of ``timesheet`` a ``Déclaré`` declaration does not prove.
+
+	Read from the declarations themselves, never from the line field: the field
+	is derived, so a value a client pushed into a grid payload proves nothing.
+	``undeclared_details`` lists lines whose declaration is leaving — a removal
+	or a move this function is called from, where the row still exists in the
+	table and would otherwise look covered. ``lines`` lets a caller that already
+	read the lines of the sheet (:func:`sheet_lines`) pass them instead of paying
+	a second query.
+
+	An empty sheet returns ``[]`` because it has no line to report — the caller
+	reads :func:`sheet_lines` to tell "nothing is uncovered" from "nothing is
+	there at all", and an empty sheet is never covered either.
+	"""
+
+	if not timesheet:
+		return []
+
+	names = list(lines) if lines is not None else sheet_lines(timesheet)
 	forced = {str(name) for name in (undeclared_details or ()) if name}
 	statuses = declaration_statuses(names)
 	return [
@@ -295,12 +321,25 @@ def reconcile_timesheet_detail_statuses(doc, method=None) -> None:
 	timesheet save costs one query whatever the number of lines.
 
 	A sheet claiming ``Declared`` is refused here unless every one of its lines
-	carries a ``Déclaré`` declaration: the parent status is an aggregate of
-	proven declarations, and a payload cannot grant it either.
+	carries a ``Déclaré`` declaration, and a sheet **without any line** is
+	refused as well: ``Declared`` aggregates proven declarations, so an empty
+	sheet proves nothing and would announce a coverage that does not exist. The
+	parent status is an aggregate of proven declarations, and a payload cannot
+	grant it either.
 	"""
 
 	rows = doc.get("time_logs") or []
 	parent_status = doc.get("status")
+
+	if parent_status == LINE_STATUS_DECLARED and not rows:
+		frappe.throw(
+			_(
+				"une feuille Declared exige au moins une ligne : une feuille vide "
+				"ne déclare rien"
+			),
+			frappe.ValidationError,
+		)
+
 	statuses = declaration_statuses([row.get("name") for row in rows if row.get("name")])
 
 	if parent_status == LINE_STATUS_DECLARED and any(

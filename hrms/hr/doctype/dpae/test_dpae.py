@@ -230,6 +230,11 @@ class TestDPAE(HRMSTestSuite):
 
 		self.assertEqual(confirm_declaration(doc.name, DECLARATION_CONFIRMATION), STATUS_DECLARED)
 		self.assertEqual(frappe.db.get_value("DPAE", doc.name, "status"), STATUS_DECLARED)
+		# The confirmation promotes the parent in the same server workflow; the
+		# explicit transition below must stay idempotent on a sheet already declared.
+		self.assertEqual(
+			frappe.db.get_value("Timesheet", self.timesheet.name, "status"), "Declared"
+		)
 		self.assertEqual(
 			sync_timesheet_declared_status(self.timesheet.name), "Declared"
 		)

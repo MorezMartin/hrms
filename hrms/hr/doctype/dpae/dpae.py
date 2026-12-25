@@ -32,9 +32,13 @@ The document is not submittable and its status stops at
 effective declaration: no draft, no HR validation, no test flow and no
 whitelisted method produces it. :func:`confirm_declaration` writes it from a
 server-side, non-whitelisted proof (:data:`DECLARATION_CONFIRMATION`) whose
-``flags`` guard is not persisted, and :func:`sync_timesheet_declared_status` only
-mirrors an existing declaration on the parent ``Timesheet``. No "deposited" or
-"real" state exists, and no URSSAF deposit is implemented here.
+``flags`` guard is not persisted, and then promotes the parent ``Timesheet``
+through :func:`sync_timesheet_declared_status` in the same server workflow, after
+the save: a confirmation that declared every line must leave the sheet
+``Declared`` without a second call. Promotion and withdrawal both require one of
+:data:`AGGREGATE_ROLES` and the ``write`` permission on the sheet, an empty sheet
+is never ``Declared``, and a refused promotion rolls the confirmation back. No
+"deposited" or "real" state exists, and no URSSAF deposit is implemented here.
 
 Each stored save also projects the state of the line it declares, in the generic
 custom field ``status`` described by :mod:`hrms.hr.doctype.dpae.line_status`: a
@@ -91,6 +95,7 @@ from frappe.utils import get_datetime, getdate, nowdate
 from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
 from hrms.hr.doctype.dpae.line_status import (
 	reset_detail_status,
+	sheet_lines,
 	sync_detail_status,
 	uncovered_lines,
 )
@@ -117,6 +122,18 @@ CONFIG_ROLES = ("HR Manager", "System Manager")
 #: Roles allowed to confirm an effective declaration server-side. The desk never
 #: reaches that path: :func:`confirm_declaration` is not whitelisted.
 CONFIRMATION_ROLES = ("HR Manager", "System Manager")
+
+#: Roles allowed to move the parent aggregate — promotion to ``Declared`` as well
+#: as withdrawal — on top of the ``write`` permission of the very timesheet. The
+#: list follows the confirmation roles and adds ``HR User``, who may record a
+#: declaration but cannot confirm one: moving the aggregate of a sheet they work
+#: on is their business, granting ``Déclaré`` is not.
+AGGREGATE_ROLES = ("HR User", "HR Manager", "System Manager")
+
+#: The savepoint :func:`confirm_declaration` opens around its save and the
+#: promotion that follows, so a refused promotion leaves neither a ``Déclaré``
+#: declaration nor a ``Declared`` line behind.
+CONFIRMATION_SAVEPOINT = "dpae_declaration_confirmation"
 
 #: The one Timesheet status :func:`sync_timesheet_declared_status` may write, and
 #: the one :func:`withdraw_timesheet_declared_status` may take back.
@@ -975,6 +992,16 @@ def confirm_declaration(doc, confirmation, *, declared_on: str | None = None):
 	lifted for the duration of this save only, through the non-persisted
 	``flags`` attribute carrying that proof — a plain save still cannot produce
 	the status, and no whitelisted endpoint exists to ask for this function.
+
+	The same workflow then promotes the parent ``Timesheet`` through
+	:func:`sync_timesheet_declared_status`: a confirmation that declared every
+	line of a sheet must leave that sheet ``Declared``, without the caller having
+	to remember a second call. The promotion is a refusal like any other — it
+	checks its own roles and the ``write`` permission on the sheet — so both the
+	save and the promotion run inside :data:`CONFIRMATION_SAVEPOINT`: a refused
+	promotion rolls the confirmation back and re-raises, leaving the declaration
+	``Validé``, its line untouched and the sheet as it was. No half-state, where
+	the service holds a declaration the sheet denies, can be stored.
 	"""
 
 	if not _is_declaration_confirmation(confirmation):
@@ -1002,9 +1029,17 @@ def confirm_declaration(doc, confirmation, *, declared_on: str | None = None):
 	doc.validate()
 
 	doc.flags.dpae_declaration_confirmed = confirmation
+	frappe.db.savepoint(CONFIRMATION_SAVEPOINT)
 	try:
 		doc.status = STATUS_DECLARED
 		doc.save()
+		try:
+			sync_timesheet_declared_status(doc.timesheet)
+		except Exception:
+			# The promotion is part of this workflow, not a follow-up the caller
+			# may skip: refused, it takes the confirmation down with it.
+			frappe.db.rollback(save_point=CONFIRMATION_SAVEPOINT)
+			raise
 		return doc.status
 	finally:
 		doc.flags.pop("dpae_declaration_confirmed", None)
@@ -1032,12 +1067,15 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	A closed timesheet is never rewritten either: a cancelled (``docstatus 2``),
 	billed or completed sheet keeps the status it has and the function returns it
 	unchanged — declaring work that is already invoiced would be a false
-	statement. The caller must hold an HR role and the write permission on this
-	very timesheet, otherwise the function raises before reading anything else.
-	Returns the resulting Timesheet status.
+	statement. An **empty** sheet is never promoted: it carries no line, so no
+	declaration proves anything about it and ``Declared`` would announce a
+	coverage that does not exist. The caller must hold one of
+	:data:`AGGREGATE_ROLES` and the write permission on this very timesheet,
+	otherwise the function raises before reading anything else. Returns the
+	resulting Timesheet status.
 	"""
 
-	frappe.only_for(HR_ROLES)
+	frappe.only_for(AGGREGATE_ROLES)
 	if not timesheet:
 		_throw("timesheet", _("une feuille de temps est requise"))
 	if not frappe.db.exists("Timesheet", timesheet):
@@ -1061,6 +1099,7 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	)
 	line_names = [row.get("name") for row in lines if row.get("name")]
 	if not line_names:
+		# No line, no proof: an empty sheet is never promoted.
 		return current
 
 	rows = (
@@ -1086,19 +1125,25 @@ def withdraw_timesheet_declared_status(timesheet: str, *, undeclared_details=())
 	it must not outlive them: a sheet left ``Declared`` while one of its lines is
 	no longer covered returns to ``Draft``. This is what a removal, a
 	cancellation or a move calls, through :meth:`DPAE.project_line_status` and
-	:meth:`DPAE.on_trash`.
+	:meth:`DPAE.on_trash`. An **empty** sheet is uncovered by definition — no
+	line, no declaration — so a withdrawal pulls it back to ``Draft`` as well
+	instead of leaving an aggregate nothing can justify. ``undeclared_details``
+	names the lines whose declaration is leaving and would still look covered in
+	the table.
 
-	It only withdraws. Writing ``Declared`` stays the business of
-	:func:`sync_timesheet_declared_status`, with its HR role and its write
-	permission on the sheet: dropping a claim nobody can prove grants nothing, so
-	this path needs no gate of its own. ``undeclared_details`` names the lines
-	whose declaration is leaving and would still look covered in the table.
+	Dropping a claim nobody can prove still moves a parent document, so the write
+	is gated exactly like the promotion: the caller must hold one of
+	:data:`AGGREGATE_ROLES` and the ``write`` permission on this very timesheet.
+	The gate is checked before the write and only when there is something to
+	withdraw — a sheet that is not ``Declared`` needs no permission to stay as it
+	is — and a refused withdrawal raises before writing anything, so neither the
+	sheet nor its lines change.
 
 	A cancelled document, and a sheet that is cancelled, billed or completed, is
-	left exactly as it is; a sheet that is not ``Declared`` is not touched. The
-	withdrawal returns the sheet to ``Draft`` and not to a previous status: the
-	aggregate never stored one, and ``Declared`` is the only status it ever
-	wrote. Returns the resulting status, ``None`` when there was nothing to do.
+	left exactly as it is. The withdrawal returns the sheet to ``Draft`` and not
+	to a previous status: the aggregate never stored one, and ``Declared`` is the
+	only status it ever wrote. Returns the resulting status, ``None`` when there
+	was nothing to do.
 	"""
 
 	if not timesheet:
@@ -1110,8 +1155,15 @@ def withdraw_timesheet_declared_status(timesheet: str, *, undeclared_details=())
 	current = sheet.get("status")
 	if sheet.get("docstatus") == 2 or current != TIMESHEET_DECLARED_STATUS:
 		return current
-	if not uncovered_lines(timesheet, undeclared_details):
+
+	lines = sheet_lines(timesheet)
+	if lines and not uncovered_lines(timesheet, undeclared_details, lines=lines):
 		return current
+
+	# A withdrawal is a write on a ``Timesheet``: the caller must be allowed to
+	# make it, exactly as for the promotion, and the check precedes the write.
+	frappe.only_for(AGGREGATE_ROLES)
+	frappe.has_permission("Timesheet", "write", doc=timesheet, throw=True)
 
 	frappe.db.set_value("Timesheet", timesheet, "status", TIMESHEET_DRAFT_STATUS)
 	return TIMESHEET_DRAFT_STATUS
