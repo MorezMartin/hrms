@@ -36,6 +36,16 @@ server-side, non-whitelisted proof (:data:`DECLARATION_CONFIRMATION`) whose
 mirrors an existing declaration on the parent ``Timesheet``. No "deposited" or
 "real" state exists, and no URSSAF deposit is implemented here.
 
+Each save also projects the status on the ``Timesheet Detail`` line it declares,
+in the custom field ``dpae_status`` (``Non déclaré``, ``Brouillon``, ``Validé``,
+``Test``, ``Déclaré``) described by
+:mod:`hrms.hr.doctype.dpae.line_status`: a declaration is one line, so a
+partially covered timesheet must say which lines are declared. The projection is
+one-way — :meth:`DPAE.sync_line_status` writes the line, nothing on the line is
+read back into the declaration — and the parent aggregate keeps reading the
+declaration statuses themselves, so a line value forced into a payload can never
+declare a timesheet.
+
 The subscriber account is not carried by this DocType: it lives on
 ``Etablissement``, one SIRET per establishment, the password in a ``Password``
 field at ``permlevel: 1``. :func:`load_config_from_etablissement` reads it
@@ -65,6 +75,10 @@ from frappe.model.document import Document
 from frappe.utils import get_datetime, getdate, nowdate
 
 from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
+from hrms.hr.doctype.dpae.line_status import (
+	reset_detail_status,
+	sync_detail_status,
+)
 from hrms.hr.doctype.etablissement.etablissement import PREFILL_FIELDS
 from hrms.hr.dpae.config import DpaeConfig
 from hrms.hr.dpae.constants import MODE_TEST, SERVICE_DIRECT, XML_ENCODING
@@ -251,6 +265,7 @@ class DPAE(Document):
 		self.validate_unique_timesheet_detail()
 		self.validate_declaration()
 		self.validate_etablissement()
+		self.sync_line_status()
 
 	def validate_status(self):
 		if self.status not in STATUSES:
@@ -296,6 +311,26 @@ class DPAE(Document):
 		if not self.name:
 			return None
 		return frappe.db.get_value("DPAE", self.name, "status")
+
+	def sync_line_status(self):
+		"""Mirror this declaration's status on its ``Timesheet Detail`` line.
+
+		The line field is a projection of the declaration, never an input: each
+		save recomputes it from the status this document really carries, so a
+		``Déclaré`` only ever reaches the line through
+		:func:`confirm_declaration` — the single path that writes that status.
+
+		The write is a column update on the line, not a save of the parent
+		``Timesheet``: a declaration never rewrites the sheet it belongs to, and
+		:func:`sync_timesheet_declared_status` stays the only parent transition.
+		"""
+
+		sync_detail_status(self.timesheet_detail, self.status)
+
+	def on_trash(self):
+		"""A deleted declaration leaves no status behind on its line."""
+
+		reset_detail_status(self.timesheet_detail)
 
 	def validate_links(self):
 		"""Refuse a declaration whose links do not describe the same line."""
@@ -817,6 +852,12 @@ def sync_timesheet_declared_status(timesheet: str) -> str:
 	``Déclaré`` DPAE. A line without a declaration, a draft, a ``Validé`` or a
 	``Test`` declaration leaves the parent untouched: partial coverage is not a
 	declaration.
+
+	The rule is read from the declarations themselves and not from the
+	``dpae_status`` projection of the lines: the projection is derived, so a
+	value a client managed to force into a grid payload proves nothing, and this
+	transition never writes a line field either — a parent status never replaces
+	the line statuses it aggregates.
 
 	A closed timesheet is never rewritten either: a cancelled (``docstatus 2``),
 	billed or completed sheet keeps the status it has and the function returns it

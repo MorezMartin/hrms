@@ -250,3 +250,28 @@ class TestDPAE(HRMSTestSuite):
 
 		self.assertEqual(sync_timesheet_declared_status(self.timesheet.name), "Billed")
 		self.assertEqual(frappe.db.get_value("Timesheet", self.timesheet.name, "status"), "Billed")
+
+	def test_the_line_status_field_is_installed(self):
+		meta = frappe.get_meta("Timesheet Detail")
+		self.assertTrue(meta.has_field("dpae_status"))
+
+		field = meta.get_field("dpae_status")
+		self.assertEqual(field.fieldtype, "Select")
+		self.assertEqual(field.read_only, 1)
+		self.assertEqual(field.no_copy, 1)
+		self.assertEqual(field.options.split("\n"), ["Non déclaré", "Brouillon", "Validé", "Test", "Déclaré"])
+
+	def test_the_line_carries_the_status_of_its_declaration(self):
+		doc = self.complete()
+
+		self.assertEqual(
+			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "dpae_status"),
+			STATUS_VALIDATED,
+		)
+
+		confirm_declaration(doc.name, DECLARATION_CONFIRMATION)
+
+		self.assertEqual(
+			frappe.db.get_value("Timesheet Detail", self.timesheet_detail, "dpae_status"),
+			STATUS_DECLARED,
+		)

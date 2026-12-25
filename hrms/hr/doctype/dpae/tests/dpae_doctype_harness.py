@@ -26,7 +26,11 @@ What the double does and does not do:
 * it mirrors two more Frappe behaviours the contract depends on: ``doc.flags`` is
   an in-memory attribute that no column stores, and a ``Version`` payload is only
   written for a metadata that enables ``track_changes`` — captured in
-  ``Store.versions`` so a test can prove the absence instead of trusting the flag.
+  ``Store.versions`` so a test can prove the absence instead of trusting the flag;
+* it carries ``frappe.custom.doctype.custom_field.custom_field`` so the custom
+  field of ``Timesheet Detail`` can be installed, keyed by ``(dt, fieldname)`` as
+  ``create_custom_fields`` upserts it — a second installation updates the same
+  record and never adds a duplicate.
 
 Every fixture value is fictive: a SIRET, an address, an identity and a NIR built
 for the person of the socle fixture (male, born 1970-01-01 in Paris, department
@@ -348,6 +352,12 @@ class Store:
 		#: ``Version`` payloads the double would write for this DocType. Only a
 		#: metadata that enables ``track_changes`` produces one, exactly as Frappe does.
 		self.versions = []
+		#: ``Custom Field`` rows ``create_custom_fields`` created, keyed by
+		#: ``(dt, fieldname)``: Frappe upserts on that pair, so a second
+		#: installation updates the same row instead of adding a duplicate.
+		self.custom_fields = {}
+		#: Every ``create_custom_fields`` call, in order, for the idempotency tests.
+		self.custom_field_calls = []
 		self.session_roles = {"HR Manager"}
 		self.session = types.SimpleNamespace(user="tester@example.com")
 		self.doctype_classes = {}
@@ -488,10 +498,30 @@ class Store:
 		self.auth = dict(self._seed_auth)
 		self.log_lines.clear()
 		self.versions.clear()
+		self.custom_fields.clear()
+		self.custom_field_calls.clear()
 		self.session_roles = {"HR Manager"}
 		self._series = {}
 
 	# -- frappe entry points -------------------------------------------------
+	def create_custom_fields(self, fields, ignore_validate=False, **kwargs):
+		"""``create_custom_fields``, upserting on ``(dt, fieldname)`` as Frappe does.
+
+		Frappe creates a ``Custom Field`` record when the pair is unknown and
+		updates it otherwise, which is what makes a second installation a no-op
+		on the metadata. The double keeps the same key and only records the
+		calls, so a test can prove both statements instead of trusting them.
+		"""
+
+		self.custom_field_calls.append(
+			{"fields": fields, "ignore_validate": ignore_validate}
+		)
+		for doctype, definitions in fields.items():
+			for definition in definitions:
+				key = (doctype, definition["fieldname"])
+				self.custom_fields.setdefault(key, {}).update(definition)
+		return self.custom_fields
+
 	def throw(self, message, exc=None, title=None, **kwargs):
 		raise (exc or ValidationError)(message)
 
@@ -711,12 +741,28 @@ def install():
 	model.document = document
 	frappe.model = model
 
+	# ``frappe.custom.doctype.custom_field.custom_field`` is imported lazily by
+	# the field installation, so the double carries it at the same path.
+	custom = types.ModuleType("frappe.custom")
+	custom_doctype = types.ModuleType("frappe.custom.doctype")
+	custom_field_package = types.ModuleType("frappe.custom.doctype.custom_field")
+	custom_field_module = types.ModuleType("frappe.custom.doctype.custom_field.custom_field")
+	custom_field_module.create_custom_fields = store.create_custom_fields
+	custom_field_package.custom_field = custom_field_module
+	custom_doctype.custom_field = custom_field_package
+	custom.doctype = custom_doctype
+	frappe.custom = custom
+
 	sys.modules.update(
 		{
 			"frappe": frappe,
 			"frappe.utils": utils,
 			"frappe.model": model,
 			"frappe.model.document": document,
+			"frappe.custom": custom,
+			"frappe.custom.doctype": custom_doctype,
+			"frappe.custom.doctype.custom_field": custom_field_package,
+			"frappe.custom.doctype.custom_field.custom_field": custom_field_module,
 		}
 	)
 
@@ -729,6 +775,10 @@ def install():
 		store.controllers[doctype] = module
 	#: The ``DPAE`` controller module, kept under its historical name.
 	store.controller = store.controllers[DPAE_DOCTYPE]
+	#: The ``dpae_status`` projection of ``Timesheet Detail``: the module the
+	#: controller imports, so it shares the same ``frappe`` double and the same
+	#: metadata.
+	store.line_status = importlib.import_module("hrms.hr.doctype.dpae.line_status")
 
 	store.restore()
 	return store
