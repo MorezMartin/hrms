@@ -20,3 +20,7 @@ hrms/public/frontend
 hrms/www/hrms.html
 hrms/public/roster
 hrms/www/roster.html
+
+# Sandbox of the transport red control: removed by its cleanup, and here so a
+# run killed before cleanup cannot leave the delivery dirty.
+.transport-red-control/

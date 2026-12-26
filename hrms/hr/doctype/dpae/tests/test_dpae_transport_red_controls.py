@@ -83,6 +83,29 @@ def source_of(path):
 		return handle.read()
 
 
+def remove_sandbox(root):
+	"""Remove the replay sandbox, proving that it is gone.
+
+	``shutil.rmtree(..., ignore_errors=True)`` hides a refusal: on this
+	workspace's FUSE layer a held handle makes the call answer nothing and
+	leaves the copy in the tree, which is how the delivery ends up dirty. One
+	writable retry, then the answer is the caller's — the suite must not report
+	a clean tree it did not obtain.
+	"""
+
+	for _ in range(2):
+		shutil.rmtree(root, ignore_errors=True)
+		if not os.path.exists(root):
+			return True
+		for current, directories, filenames in os.walk(root):
+			for name in directories + filenames:
+				try:
+					os.chmod(os.path.join(current, name), 0o700)
+				except OSError:
+					pass
+	return not os.path.exists(root)
+
+
 class BaseSource:
 	"""The base sources the controls compare against, read once."""
 
@@ -212,12 +235,17 @@ class BaseBehaviourTest(unittest.TestCase):
 class RedRunTest(unittest.TestCase):
 	"""The new suite, replayed against the base tree, must fail there."""
 
+	def sandbox_removed(self, root):
+		"""The replay leaves no copy behind: a dirty delivery is not a delivery."""
+
+		if not remove_sandbox(root):
+			self.fail(f"the replay sandbox survived its cleanup: {root}")
+
 	def sandbox(self):
 		root = os.path.join(REPO_ROOT, SANDBOX_NAME)
-		if os.path.exists(root):
-			shutil.rmtree(root, ignore_errors=True)
+		remove_sandbox(root)
 		os.makedirs(root, exist_ok=True)
-		self.addCleanup(shutil.rmtree, root, True)
+		self.addCleanup(self.sandbox_removed, root)
 
 		archive = subprocess.run(
 			["git", "-C", REPO_ROOT, "archive", BASE_COMMIT, "hrms"],
