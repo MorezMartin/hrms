@@ -211,6 +211,11 @@ class BaseBehaviourTest(unittest.TestCase):
 
 	def arm(self, module, error=None):
 		class Transport:
+			#: The delivered batch resolves the adapter from the declaration's
+			#: stored establishment and refuses one that names none; the base
+			#: module does not read this attribute, so one double serves both.
+			etablissement = harness.ETABLISSEMENT
+
 			def __init__(self):
 				self.flows = []
 

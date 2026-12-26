@@ -47,7 +47,9 @@ nothing is ever sent with another row's credentials or endpoint.
 :func:`activate` still installs a single establishment's adapter, and that
 mono-establishment adapter answers only for its own name
 (:meth:`UrssafDepositTransport.for_etablissement`), so the same refusal covers
-it.
+it. An adapter that carries neither a resolver nor an establishment name says
+nothing about whose account it holds, and is refused rather than used for the
+whole batch: no unscoped fallback exists.
 
 The answer is the whole HTTP exchange, whatever its status: the status, the
 headers, the raw body and the inflated payload (:class:`DepositResponse`). A
@@ -254,8 +256,9 @@ class UrssafDepositRegistry:
 	registry rather than one account: the batch asks it for the adapter of each
 	declaration's *stored* ``etablissement`` (:func:`~hrms.hr.doctype.dpae.bulk.transport_for`)
 	and gets ``None`` when that establishment has no account here. Nothing is
-	ever borrowed from another row: an establishment is registered once and its
-	adapter answers for that name only.
+	ever borrowed from another row: an establishment is registered once, its
+	adapter answers for that name only, and :meth:`add` refuses a transport
+	whose own establishment differs from the name requested.
 
 	It is not a transport itself — no ``deposit``, no ``config`` — so it can
 	never be used as a fallback that sends with whichever account is at hand.
@@ -269,12 +272,27 @@ class UrssafDepositRegistry:
 			self.add(transport.etablissement, transport=transport)
 
 	def add(self, etablissement, *, transport=None, config_loader=None) -> UrssafDepositTransport:
-		"""Register the account of ``etablissement``; each name is registered once."""
+		"""Register the account of ``etablissement``; each name is registered once.
 
+		The requested name and the account's own establishment must be the same:
+		registering an adapter under another name would let the resolver of that
+		name answer with a foreign account, which is exactly the cross-account
+		deposit the batch must never perform. A mismatch is refused here rather
+		than discovered at the socket.
+		"""
+
+		name = etablissement.strip() if isinstance(etablissement, str) else ""
+		if not name:
+			raise DpaeConfigError("an account is registered under an establishment name")
 		if transport is None:
-			transport = UrssafDepositTransport(etablissement, config_loader=config_loader)
+			transport = UrssafDepositTransport(name, config_loader=config_loader)
 		elif config_loader is not None:
 			raise DpaeConfigError("an existing transport already carries its configuration loader")
+		elif getattr(transport, "etablissement", None) != name:
+			raise DpaeConfigError(
+				f"this transport holds {getattr(transport, 'etablissement', None)!r}, "
+				f"not {name!r}: an account is registered under its own establishment"
+			)
 		if transport.etablissement in self._transports:
 			raise DpaeConfigError(
 				f"the establishment {transport.etablissement} is already registered"

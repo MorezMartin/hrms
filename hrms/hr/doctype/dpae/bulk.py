@@ -652,6 +652,13 @@ def transport_for(doc):
 	  mono-establishment install can never send one establishment's flow with
 	  another's account.
 
+	An adapter that answers neither shape — no resolver, no non-empty
+	``etablissement`` — says nothing about whose account it holds, so it is
+	**refused**: there is no fallback that would hand it the whole batch. A
+	selection of two establishments must never leave on whichever account
+	happens to be installed, so an unscoped adapter answers ``None`` and the
+	declaration is refused before any flow is built.
+
 	``None`` means no adapter for this declaration: nothing is built and
 	nothing is sent.
 	"""
@@ -667,7 +674,7 @@ def transport_for(doc):
 		declared = getattr(doc, "etablissement", None)
 		declared = declared.strip() if isinstance(declared, str) else ""
 		return installed if bound.strip() == declared else None
-	return installed
+	return None
 
 
 def set_deposit_validator(validator) -> None:

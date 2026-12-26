@@ -46,6 +46,7 @@ import socket
 import sys
 import threading
 import time
+import types
 import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
@@ -828,6 +829,115 @@ class EtablissementRoutingTest(TransportTestCase):
 		with self.assertRaises(Exception):
 			TRANSPORT.activate_registry(harness.ETABLISSEMENT)
 		self.assertEqual(len(registry), 1)
+
+	def test_a_registry_refuses_an_account_under_another_name(self):
+		"""An account is registered under its own establishment, or not at all.
+
+		Registering A's adapter under B's name would let the resolver of B
+		answer with A's account — the very cross-account deposit the batch
+		must never perform — so the registry refuses the mismatch instead of
+		storing it and leaving it to the socket.
+		"""
+
+		other = self.other_etablissement()
+		server_a = self.start()
+		server_b = self.start()
+		registry = TRANSPORT.UrssafDepositRegistry()
+		transport_a = TRANSPORT.UrssafDepositTransport(
+			harness.ETABLISSEMENT, config_loader=self.loader(server_a)
+		)
+		transport_b = TRANSPORT.UrssafDepositTransport(other.name, config_loader=self.loader(server_b))
+		registry.add(harness.ETABLISSEMENT, transport=transport_a)
+
+		with self.assertRaises(TRANSPORT.DpaeConfigError) as refusal:
+			registry.add(other.name, transport=transport_a)
+		self.assertIn(other.name, str(refusal.exception))
+		self.assertIn(harness.ETABLISSEMENT, str(refusal.exception))
+		self.assertIsNone(registry.for_etablissement(other.name))
+		self.assertEqual(list(registry.etablissements), [harness.ETABLISSEMENT])
+
+		# The same account under its own name is the only accepted form.
+		registry.add(other.name, transport=transport_b)
+		self.assertIs(registry.for_etablissement(other.name), transport_b)
+		self.assertEqual(server_a.requests, [])
+		self.assertEqual(server_b.requests, [])
+
+
+class UnscopedAdapterTest(TransportTestCase):
+	"""An adapter that names no establishment is refused, never used as a fallback.
+
+	The amended contract removes the last global path. An adapter with neither
+	``for_etablissement`` nor a non-empty ``etablissement`` says nothing about
+	whose account it holds, so it must answer ``None``: no flow, no validator,
+	no byte. The probe wraps the **real** transport aimed at a local server, so
+	a fallback would be visible in the bytes rather than only in a return value.
+	"""
+
+	def unscoped(self, server):
+		"""The real adapter of the fixture establishment, wrapped anonymously."""
+
+		real = TRANSPORT.UrssafDepositTransport(
+			harness.ETABLISSEMENT, config_loader=self.loader(server)
+		)
+
+		class Unscoped:
+			def __init__(self):
+				self.calls = 0
+
+			def deposit(self, flow):
+				self.calls += 1
+				return real.deposit(flow)
+
+		probe = Unscoped()
+		self.bulk.set_deposit_transport(probe)
+		self.bulk.set_deposit_validator(self.validator)
+		return probe
+
+	def test_an_unscoped_adapter_receives_no_foreign_flow(self):
+		other = self.other_etablissement()
+		server = self.start()
+		probe = self.unscoped(server)
+		doc_b = self.valid_for(other, harness.OTHER_DETAIL)
+
+		result = self.deposit(doc_b.name)
+
+		self.assertEqual(result["outcome"], "transport_required")
+		self.assertIn(other.name, result["reason"])
+		# The wrapper would have sent B's flow on A's account: it is never asked.
+		self.assertEqual(probe.calls, 0)
+		self.assertEqual(server.requests, [])
+		self.assertEqual(self.validator.seen, [])
+		self.assertEqual(self.rows(), {})
+		self.assertEqual(self.declaration_status(doc_b.name), "Validé")
+		self.assertEqual(self.line(harness.OTHER_DETAIL)["status"], "Draft")
+
+	def test_an_unscoped_adapter_receives_nothing_even_for_its_own(self):
+		"""No metadata means no claim on any establishment, not even the right one."""
+
+		server = self.start()
+		probe = self.unscoped(server)
+		doc = self.valid()
+
+		result = self.deposit(doc.name)
+
+		self.assertEqual(result["outcome"], "transport_required")
+		self.assertEqual(probe.calls, 0)
+		self.assertEqual(server.requests, [])
+		self.assertEqual(self.validator.seen, [])
+		self.assertEqual(self.rows(), {})
+
+	def test_transport_for_answers_none_without_metadata(self):
+		server = self.start()
+		probe = self.unscoped(server)
+		doc = self.valid()
+		other = self.other_etablissement()
+
+		for declared in (doc.etablissement, other.name, None, "", "   "):
+			with self.subTest(declared=declared):
+				self.assertIsNone(
+					self.bulk.transport_for(types.SimpleNamespace(etablissement=declared))
+				)
+		self.assertIs(self.bulk.deposit_transport(), probe)
 
 
 class LostAnswerTest(TransportTestCase):

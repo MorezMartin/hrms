@@ -72,6 +72,11 @@ class Transport:
 	session or sabotage the local confirmation.
 	"""
 
+	#: The double declares the establishment it serves: the batch resolves the
+	#: adapter from the declaration's stored establishment and refuses an
+	#: adapter that names none.
+	etablissement = harness.ETABLISSEMENT
+
 	def __init__(self, response=None, error=None, before=None):
 		self.flows = []
 		self.response = response if response is not None else BULK.DepositResponse(200, {}, RAW_BODY)

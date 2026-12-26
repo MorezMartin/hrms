@@ -66,6 +66,12 @@ class Transport:
 	declarations: any acceptance here would be a lie.
 	"""
 
+	#: The batch resolves the adapter from the declaration's stored
+	#: establishment, so a double declares its own: this one answers for the
+	#: fixture establishment and for no other. It is not an unscoped adapter,
+	#: which the batch refuses instead of handing it every establishment.
+	etablissement = harness.ETABLISSEMENT
+
 	def __init__(self, response=None, error=None, before=None):
 		self.flows = []
 		self.response = response if response is not None else BULK.DepositResponse(200, {}, RAW_BODY)

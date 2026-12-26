@@ -482,5 +482,124 @@ class PreviousDeliveryRedTest(unittest.TestCase):
 		self.assertNotIn("payload", self.old.transport.DepositResponse.__slots__)
 
 
+class UnscopedFallbackRedTest(unittest.TestCase):
+	"""The rejected fallback, replayed: an unscoped adapter took the whole batch.
+
+	``f9cfe20`` — the commit the amended contract rejects — ended
+	``transport_for`` with ``return installed``: an adapter that names no
+	establishment was handed every flow, whatever establishment the declaration
+	belonged to. The probe holds a declaration of a **second** establishment and
+	an adapter that declares nothing, on both modules: the old one hands it B's
+	flow, the delivered one answers ``transport_required`` without a flow.
+
+	No socket is opened here either: the adapter is a recorder, which is enough
+	to prove whose flow it was *given*.
+	"""
+
+	DELIVERY = "f9cfe2055ebe26464b7f002bc230b543ae34cc2f"
+	RAW_BODY = b"<Retour><idFlux>FLUX-FICTIF-0001</idFlux><statut>accepte</statut></Retour>"
+
+	class Unscoped:
+		"""An adapter with neither ``etablissement`` nor ``for_etablissement``."""
+
+		def __init__(self, module):
+			self.module = module
+			self.flows = []
+
+		def deposit(self, flow):
+			self.flows.append(flow)
+			return self.module.DepositResponse(200, {}, UnscopedFallbackRedTest.RAW_BODY)
+
+	class Validator:
+		def __init__(self, module):
+			self.module = module
+			self.seen = []
+
+		def __call__(self, response, doc):
+			self.seen.append((response, doc))
+			return self.module.DepositVerdict(accepted=True, reference="RETOUR-FICTIF-0001")
+
+	def setUp(self):
+		harness.reset()
+		self.store = STORE
+		self.old = self.load_previous()
+
+	def tearDown(self):
+		BULK.clear_deposit_transport()
+		BULK.clear_deposit_validator()
+		harness.reset()
+
+	def previous_source(self):
+		result = git_show(BULK_MODULE, self.DELIVERY)
+		if result.returncode != 0:
+			raise unittest.SkipTest(f"cannot read {BULK_MODULE} at {self.DELIVERY}: {result.stderr.strip()}")
+		return result.stdout
+
+	def load_previous(self):
+		"""The rejected delivery's ``bulk``, executed like the current one."""
+
+		bulk = types.ModuleType("dpae_bulk_previous_fallback")
+		bulk.__file__ = os.path.join(REPO_ROOT, BULK_MODULE)
+		exec(compile(self.previous_source(), bulk.__file__, "exec"), bulk.__dict__)
+		return bulk
+
+	def other_etablissement(self):
+		return harness.insert_etablissement(
+			self.store, siret="99988877766655", motdepasse="autre-mot-de-passe-fictif", nom="FICTIF-B"
+		)
+
+	def declaration(self, establishment):
+		"""A complete declaration of ``establishment``: the one whose flow matters."""
+
+		doc = STORE.controller.create_from_timesheet_detail(harness.OTHER_DETAIL)
+		for key, value in harness.COMPLETE_DECLARATION.items():
+			setattr(doc, key, value)
+		doc.etablissement = establishment.name
+		doc.siret = establishment.siret
+		doc.status = "Validé"
+		doc.save()
+		return doc
+
+	def test_the_rejected_transport_for_hands_a_foreign_flow_to_an_unscoped_adapter(self):
+		# The defect itself, in the source that shipped it: the fallback line.
+		self.assertIn("\n\treturn installed\n", self.previous_source())
+		self.assertNotIn("\n\treturn installed\n", source_of(BULK_MODULE))
+
+		other = self.other_etablissement()
+		doc_b = self.declaration(other)
+		unscoped = self.Unscoped(self.old)
+		validator = self.Validator(self.old)
+		self.old.set_deposit_transport(unscoped)
+		self.old.set_deposit_validator(validator)
+
+		# Replayed: no metadata on the adapter, and B's flow is still handed to it.
+		self.assertIs(
+			self.old.transport_for(types.SimpleNamespace(etablissement=other.name)), unscoped
+		)
+		old_result = self.old.deposit_dpae_batch([doc_b.name])["results"][0]
+		self.assertEqual(old_result["outcome"], "deposited")
+		self.assertEqual(len(unscoped.flows), 1)
+		handed = unscoped.flows[0]
+		handed = handed.encode() if isinstance(handed, str) else handed
+		# It is B's document that was handed to an adapter naming no account.
+		self.assertIn(b"99988877766655", handed)
+		self.assertNotIn(b"12345678901234", handed)
+
+		# Delivered: the same adapter names nothing, so it is never asked.
+		harness.reset()
+		other = self.other_etablissement()
+		doc_b = self.declaration(other)
+		unscoped = self.Unscoped(BULK)
+		validator = self.Validator(BULK)
+		BULK.set_deposit_transport(unscoped)
+		BULK.set_deposit_validator(validator)
+
+		self.assertIsNone(BULK.transport_for(types.SimpleNamespace(etablissement=other.name)))
+		result = BULK.deposit_dpae_batch([doc_b.name])["results"][0]
+		self.assertEqual(result["outcome"], "transport_required")
+		self.assertEqual(unscoped.flows, [])
+		self.assertEqual(validator.seen, [])
+
+
 if __name__ == "__main__":
 	unittest.main()
