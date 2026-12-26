@@ -273,9 +273,13 @@ class ResponseShapeTest(DepositTestCase):
 		self.assertEqual(response.body, RAW_BODY)
 
 	def test_an_answer_that_is_not_a_raw_response_is_refused(self):
-		doc = self.valid()
 		for answer in (object(), {"accepted": True}, "accepted", b"accepted"):
 			with self.subTest(answer=type(answer).__name__):
+				# Each case starts from its own declaration: an unreadable answer
+				# leaves the attempt ``SentUnknown``, so a second deposit on the
+				# same one is a reconciliation and not another probe of the shape.
+				harness.reset()
+				doc = self.valid()
 				self.arm(transport=Transport(response=answer))
 				result = self.bulk.deposit_dpae_batch([doc.name])
 				self.assertEqual(result["results"][0]["outcome"], "refused")
@@ -308,9 +312,13 @@ class ValidatorGateTest(DepositTestCase):
 		self.assertEqual(self.declarations()[doc.name]["status"], "Validé")
 
 	def test_a_look_alike_verdict_is_refused(self):
-		doc = self.valid()
 		for verdict in (types.SimpleNamespace(accepted=True), True, {"accepted": True}, "accepté"):
 			with self.subTest(verdict=type(verdict).__name__):
+				# A verdict the contract does not recognise leaves the attempt
+				# unknown: a second deposit on the same content would be a
+				# reconciliation, so each shape gets its own declaration.
+				harness.reset()
+				doc = self.valid()
 				self.arm(validator=Validator(verdict=verdict))
 				result = self.bulk.deposit_dpae_batch([doc.name])
 				self.assertEqual(result["results"][0]["outcome"], "refused")

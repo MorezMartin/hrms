@@ -1,0 +1,146 @@
+{
+ "actions": [],
+ "autoname": "DPAE-ATT-.#####",
+ "creation": "2026-12-26 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 0,
+ "engine": "InnoDB",
+ "field_order": [
+  "dpae",
+  "attempt_key",
+  "column_break_cle",
+  "state",
+  "payload_hash",
+  "transport_section",
+  "transport_reference",
+  "response_status",
+  "error_code"
+ ],
+ "fields": [
+  {
+   "fieldname": "dpae",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "DPAE",
+   "options": "DPAE",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Nom de la DPAE et empreinte de son contenu métier. La contrainte d'unicité est ce qui empêche deux tentatives pour le même contenu.",
+   "fieldname": "attempt_key",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Clé de tentative",
+   "length": 140,
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "column_break_cle",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Prepared",
+   "description": "Prepared, SentUnknown, AcceptedPendingConfirmation, Confirmed, Rejected, FailedBeforeSend.",
+   "fieldname": "state",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "État",
+   "options": "Prepared\nSentUnknown\nAcceptedPendingConfirmation\nConfirmed\nRejected\nFailedBeforeSend",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "SHA-256 des champs métier stables : empreinte à sens unique, aucun XML, aucun NIR, aucun secret n'est stocké ici.",
+   "fieldname": "payload_hash",
+   "fieldtype": "Data",
+   "label": "Empreinte du contenu",
+   "length": 64,
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "transport_section",
+   "fieldtype": "Section Break",
+   "label": "Transport"
+  },
+  {
+   "description": "Référence non secrète rendue par le service, conservée pour reprendre la confirmation locale sans renvoyer le flux.",
+   "fieldname": "transport_reference",
+   "fieldtype": "Data",
+   "label": "Référence du service",
+   "length": 140,
+   "read_only": 1
+  },
+  {
+   "description": "Code HTTP brut de la réponse, jamais son corps.",
+   "fieldname": "response_status",
+   "fieldtype": "Int",
+   "label": "Statut de la réponse",
+   "read_only": 1
+  },
+  {
+   "description": "Code borné expliquant l'état, jamais le texte d'une exception.",
+   "fieldname": "error_code",
+   "fieldtype": "Data",
+   "label": "Code d'erreur",
+   "length": 40,
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "is_submittable": 0,
+ "links": [],
+ "modified": "2026-12-26 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "HR",
+ "name": "DPAE Deposit Attempt",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "HR Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "HR User",
+   "share": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "search_fields": "dpae,attempt_key,state",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "attempt_key",
+ "track_changes": 1
+}

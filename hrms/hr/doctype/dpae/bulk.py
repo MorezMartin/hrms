@@ -51,6 +51,28 @@ validator separately. Any transport, validation, permission or confirmation
 error annuls that one declaration — its status stays the one it had — and the
 other items carry on with their own result.
 
+Before any of that, the deposit **consults the persisted attempt** of the
+declaration (:mod:`hrms.hr.doctype.dpae.attempts`) and lets it decide whether a
+flow may leave at all. The consultation is fail-closed in both directions:
+
+* a ``Confirmed`` attempt is ignored — the declaration was already declared, a
+  second send would say the same thing twice;
+* an ``AcceptedPendingConfirmation`` attempt resumes the *local* confirmation
+  from the reference stored on it, without sending the flow again;
+* a ``SentUnknown`` attempt answers ``reconciliation_required``: the previous
+  flow may have reached the service, and no local state can prove it did not, so
+  a human reconciles before anything else is sent;
+* a ``Rejected`` attempt answers ``previously_rejected`` — a refusal is not a
+  reason to retry automatically.
+
+The attempt is opened only once a send is possible, and its state is committed
+**before** the outgoing call: if that write does not commit, no call is made.
+A transport that raises leaves the attempt ``SentUnknown``; an accepted answer
+is recorded with its non-secret reference *before* the local confirmation, so a
+crash between the two is resumable instead of resendable; and a local
+confirmation that fails keeps the accepted attempt pending, with the
+declaration ``Validé``.
+
 No motif returned by this module is ever the text of an exception: every reason
 is one of the module's own whitelisted messages (:data:`REASONS`), the field
 name of a rejected column when the whitelist knows it, and nothing else. A
@@ -67,6 +89,7 @@ import frappe
 from frappe import _
 from frappe.utils import getdate
 
+from hrms.hr.doctype.dpae import attempts
 from hrms.hr.doctype.dpae.declarations import HR_ROLES, declarations_for
 from hrms.hr.doctype.dpae.dpae import (
 	CONFIRMATION_ROLES,
@@ -104,6 +127,15 @@ OUTCOME_VALIDATION_REQUIRED = "validation_required"
 OUTCOME_REFUSED = "refused"
 OUTCOME_SKIPPED = "skipped"
 OUTCOME_ERROR = "error"
+#: The declaration's attempt says it is already declared: nothing to send.
+OUTCOME_ALREADY_CONFIRMED = "already_confirmed"
+#: The accepted answer was recorded and the local confirmation ran again, with
+#: no flow sent.
+OUTCOME_CONFIRMATION_RESUMED = "confirmation_resumed"
+#: A previous flow may have reached the service: reconcile before sending.
+OUTCOME_RECONCILIATION_REQUIRED = "reconciliation_required"
+#: The service already refused this content: no automatic resend follows.
+OUTCOME_PREVIOUSLY_REJECTED = "previously_rejected"
 
 
 # --- Motif whitelist ---------------------------------------------------------
@@ -126,6 +158,21 @@ REASONS = {
 	"validation_refused_field": "validation refusée sur le champ « {field} »",
 	"permission_refused": "opération refusée : permission insuffisante",
 	"operation_refused": "opération refusée par le serveur",
+	"already_confirmed": "cette déclaration a déjà été confirmée : aucun nouvel envoi",
+	"confirmation_resumed": "réponse déjà acceptée : confirmation locale reprise sans nouvel envoi",
+	"reconciliation_required": (
+		"un envoi précédent n'a pas de réponse connue : réconciliation obligatoire avant tout nouvel envoi"
+	),
+	"previously_rejected": "le service a déjà refusé ce contenu : aucun renvoi automatique",
+	"attempt_not_persisted": "la tentative n'a pas pu être enregistrée : aucun envoi n'a été fait",
+	"answer_not_recorded": (
+		"réponse acceptée mais non enregistrée : réconciliation obligatoire avant toute confirmation"
+	),
+	"transport_refused_before_send": "le transport a refusé avant tout envoi : aucun octet n'est parti",
+	"content_changed": (
+		"le contenu de la déclaration a changé alors qu'une tentative précédente n'est pas terminée : "
+		"réconciliation obligatoire avant tout nouvel envoi"
+	),
 }
 
 #: The only column names a motif may quote: the fields of the ``DPAE`` doctype
@@ -595,7 +642,7 @@ def deposit_validator():
 	return _VALIDATOR
 
 
-def validate_deposit_answer(response, doc=None):
+def validate_deposit_answer(response, doc=None, *, on_accepted=None, on_refused=None):
 	"""Validate a raw response, build the proof, and confirm through it.
 
 	The **only** path to ``Déclaré`` outside the controller itself, and a
@@ -606,6 +653,20 @@ def validate_deposit_answer(response, doc=None):
 	:func:`~hrms.hr.doctype.dpae.dpae.confirm_declaration`. A proof built and then
 	discarded would be no proof at all, so the object the validator produced is
 	the one the confirmation receives.
+
+	``on_accepted`` is the deposit's own record of the acceptance: it runs with
+	``(verdict, response)`` after the validator accepted and **before** the
+	confirmation, which is where ``AcceptedPendingConfirmation`` and the
+	non-secret reference are persisted. An exception raised there stops the
+	confirmation: an accepted answer that could not be recorded must not produce
+	a local ``Déclaré``, because nothing would then be resumable.
+
+	``on_refused`` runs with ``(verdict, response)`` when the answer was *not*
+	accepted, which lets the caller tell a refusal the response contract
+	pronounced — a well-formed :class:`DepositVerdict` with ``accepted`` not
+	``True``, a definitive answer — from a validator that answered something the
+	contract does not recognise. The first is a rejection to record; the second
+	is a local contract violation, which must leave the attempt unknown.
 
 	Returns the proof it built, so a caller — and a test — can tell the proof that
 	was transmitted from the one that was not. ``None`` means **no write**: no
@@ -623,9 +684,13 @@ def validate_deposit_answer(response, doc=None):
 
 	verdict = validator(response, doc)
 	if not isinstance(verdict, DepositVerdict) or verdict.accepted is not True:
+		if on_refused is not None:
+			on_refused(verdict, response)
 		return None
 
 	proof = DepositProof(_PROOF_TOKEN, verdict.reference)
+	if on_accepted is not None:
+		on_accepted(verdict, response)
 	return confirm_deposit(doc, proof)
 
 
@@ -733,19 +798,47 @@ def _test_flow(doc) -> str:
 	return flow
 
 
+class AcceptanceNotRecorded(Exception):
+	"""An accepted answer whose acceptance could not be stored.
+
+	Raised by the deposit's own ``on_accepted`` hook, so the answer can say
+	"reconcile" instead of "error": the service accepted a flow the local store
+	cannot account for, which is exactly the case a second send would duplicate.
+	"""
+
+
+class TransportRefusedBeforeSend(Exception):
+	"""A transport that knows no byte left the process.
+
+	An adapter may raise this — and only this — when it refused *before*
+	connecting: an unset endpoint, a refused credential read, a local rendering
+	failure. Every other exception means the flow may have been written, so the
+	attempt stays ``SentUnknown``.
+	"""
+
+
 def _deposit_one(name: str) -> dict:
 	"""Deposit one declaration, and answer what happened to it.
 
 	Every refusal is caught here: the declaration keeps the status it had — read
 	back from the database, never from the request — and the caller gets a motif
 	instead of an exception, so the other selected declarations still run.
+
+	The order is the contract: lock the declaration, re-read its stored status,
+	then consult the persisted attempt and let it forbid the send, then gate on
+	the transport and the validator, then render the flow, then record the
+	attempt, commit it, and only then call the transport.
 	"""
 
 	try:
 		if not frappe.db.exists("DPAE", name):
 			return _result(name, None, OUTCOME_ERROR, motif("unknown_dpae"))
 
-		doc = frappe.get_doc("DPAE", name)
+		# ``FOR UPDATE`` on the declaration: from here on no other session can
+		# commit a send for it without this read seeing the stored attempt. A
+		# lock that cannot be taken is an operational refusal, and no flow is
+		# built — the failure reaches the caller as a bounded error, not a send.
+		doc = attempts.locked_declaration(name)
 		frappe.has_permission("DPAE", "read", doc=doc, throw=True)
 		frappe.has_permission("DPAE", "write", doc=doc, throw=True)
 
@@ -759,6 +852,24 @@ def _deposit_one(name: str) -> dict:
 				motif("status_not_eligible", status=status or _("(vide)")),
 			)
 
+		# Before any transport: what the attempt record says about this content.
+		key = attempts.attempt_key(doc)
+		existing = attempts.find_attempt(key, for_update=True)
+		blocked = _attempt_verdict(name, existing)
+		if blocked is not None:
+			return blocked
+
+		# The content may have changed since a send that never finished: a new
+		# key is a new attempt locally, not a licence to send it beside one that
+		# may still be with the service.
+		if attempts.find_unfinished(name, for_update=True, exclude_key=key):
+			return _result(
+				name,
+				status,
+				OUTCOME_RECONCILIATION_REQUIRED,
+				motif("content_changed"),
+			)
+
 		transport = deposit_transport()
 		if transport is None:
 			return _result(name, status, OUTCOME_TRANSPORT_REQUIRED, motif("transport_required"))
@@ -768,21 +879,207 @@ def _deposit_one(name: str) -> dict:
 		if deposit_validator() is None:
 			return _result(name, status, OUTCOME_VALIDATION_REQUIRED, motif("validator_required"))
 
-		response = transport.deposit(_test_flow(doc))
+		# Rendering comes first: a declaration that cannot produce a flow has
+		# nothing to send, so no attempt row is opened for it.
+		flow = _test_flow(doc)
+
+		attempt, failure = _attempt_for_send(doc, existing)
+		if failure is not None:
+			return failure
+
+		# The commitment, in its own transaction, before any outgoing call. A
+		# write that does not commit means no call at all.
+		try:
+			attempts.register_send(attempt)
+		except Exception as exc:
+			_annotate(attempt, attempts.ERROR_OUTBOX_NOT_PERSISTED)
+			_remember_failure(name, exc)
+			return _result(
+				name, status, OUTCOME_ERROR, motif("attempt_not_persisted")
+			)
+
+		try:
+			response = transport.deposit(flow)
+		except TransportRefusedBeforeSend:
+			# Proven local refusal: nothing left the process, so the attempt is
+			# re-armable instead of unknown.
+			attempts.record_failed_before_send(attempt, error_code=attempts.ERROR_TRANSPORT_RAISED)
+			return _result(name, status, OUTCOME_ERROR, motif("transport_refused_before_send"))
+		except Exception as exc:
+			# The flow may have been written and the answer is unknown, not
+			# absent: the attempt stays ``SentUnknown`` and blocks any resend.
+			_annotate(attempt, attempts.ERROR_TRANSPORT_RAISED)
+			raise exc
+
 		if not isinstance(response, DepositResponse):
+			# Nothing can be read from that answer: no declaration, and no
+			# licence to send again — the attempt stays unknown.
+			_annotate(attempt, attempts.ERROR_ANSWER_INVALID)
 			return _result(name, status, OUTCOME_REFUSED, motif("answer_invalid"))
 
-		# ``validate_deposit_answer`` is the only path to ``Déclaré``: it applies
-		# the validator, builds the proof and only then confirms. A ``None`` is a
-		# refusal, and nothing was written.
-		proof = validate_deposit_answer(response, doc)
+		accepted, refused = [], []
+
+		def record_acceptance(verdict, raw):
+			# Persisted before the local confirmation, in its own transaction: an
+			# accepted answer that is not recorded would be neither resumable nor
+			# safe to resend.
+			accepted.append(True)
+			try:
+				attempts.record_accepted(
+					attempt,
+					response_status=getattr(raw, "status_code", None),
+					reference=verdict.reference,
+				)
+			except Exception as exc:
+				raise AcceptanceNotRecorded(str(type(exc).__name__)) from exc
+
+		def record_refusal(verdict, raw):
+			# Only a well-formed verdict is a refusal the service pronounced. Any
+			# other shape is a local contract violation, which says nothing about
+			# what the service received.
+			if isinstance(verdict, DepositVerdict):
+				refused.append(True)
+
+		try:
+			# ``validate_deposit_answer`` is the only path to ``Déclaré``: it
+			# applies the validator, builds the proof and only then confirms.
+			proof = validate_deposit_answer(
+				response, doc, on_accepted=record_acceptance, on_refused=record_refusal
+			)
+		except AcceptanceNotRecorded as exc:
+			_annotate(attempt, attempts.ERROR_ANSWER_REFUSED)
+			_remember_failure(name, exc)
+			return _result(
+				name,
+				status,
+				OUTCOME_RECONCILIATION_REQUIRED,
+				motif("answer_not_recorded"),
+			)
+		except Exception as exc:
+			# The answer was accepted, the local confirmation refused: keep the
+			# accepted attempt pending so a retry confirms without resending.
+			_annotate(
+				attempt,
+				attempts.ERROR_CONFIRMATION_FAILED if accepted else attempts.ERROR_ANSWER_REFUSED,
+			)
+			raise exc
+
 		if proof is None:
+			if refused:
+				# A definitive refusal: recorded as such, and never retried by
+				# itself.
+				_annotate(attempt, attempts.ERROR_ANSWER_REFUSED)
+				attempts.record_rejected(
+					attempt,
+					response_status=getattr(response, "status_code", None),
+					error_code=attempts.ERROR_REJECTED_BY_SERVICE,
+				)
+			else:
+				# A validator answering something the contract does not
+				# recognise: the attempt stays unknown, so nothing is resent.
+				_annotate(attempt, attempts.ERROR_ANSWER_REFUSED)
 			return _result(name, status, OUTCOME_REFUSED, motif("answer_refused"))
 
+		attempts.record_confirmed(attempt)
 		return _result(name, doc.status, OUTCOME_DEPOSITED)
 	except Exception as exc:
 		_remember_failure(name, exc)
 		return _result(name, _stored_status(name), OUTCOME_ERROR, _reason(exc))
+
+
+def _attempt_verdict(name, existing):
+	"""What a stored attempt forbids, or ``None`` when a send may proceed.
+
+	``Confirmed`` is ignored, ``AcceptedPendingConfirmation`` resumes the local
+	confirmation from the stored reference without sending, ``SentUnknown``
+	requires a reconciliation, and ``Rejected`` refuses an automatic resend.
+	``FailedBeforeSend`` and ``Prepared`` are the two states a send may start
+	from — nothing left the process in either.
+	"""
+
+	if not existing:
+		return None
+	state = existing.get("state")
+
+	if state == attempts.STATE_CONFIRMED:
+		return _result(name, _stored_status(name), OUTCOME_ALREADY_CONFIRMED, motif("already_confirmed"))
+
+	if state == attempts.STATE_ACCEPTED_PENDING_CONFIRMATION:
+		return _resume_confirmation(name, existing)
+
+	if state == attempts.STATE_SENT_UNKNOWN:
+		return _result(
+			name,
+			_stored_status(name),
+			OUTCOME_RECONCILIATION_REQUIRED,
+			motif("reconciliation_required"),
+		)
+
+	if state == attempts.STATE_REJECTED:
+		return _result(
+			name,
+			_stored_status(name),
+			OUTCOME_PREVIOUSLY_REJECTED,
+			motif("previously_rejected"),
+		)
+
+	# ``Prepared`` or ``FailedBeforeSend``: nothing was sent, so the flow may go.
+	return None
+
+
+def _resume_confirmation(name, existing) -> dict:
+	"""Confirm locally from an accepted attempt, without sending anything.
+
+	The flow is *not* rebuilt and never re-sent: the stored attempt carries the
+	non-secret reference and the declaration is re-read here. A confirmation
+	that refuses keeps the attempt pending and answers ``error``; one that
+	succeeds moves it to ``Confirmed`` and answers ``confirmation_resumed``.
+	"""
+
+	try:
+		doc = frappe.get_doc("DPAE", name)
+		proof = DepositProof(_PROOF_TOKEN, existing.get("transport_reference"))
+		confirm_deposit(doc, proof)
+	except Exception as exc:
+		_remember_failure(name, exc)
+		return _result(name, _stored_status(name), OUTCOME_ERROR, _reason(exc))
+
+	attempt = frappe.get_doc(attempts.ATTEMPT_DOCTYPE, existing.get("name"))
+	attempts.record_confirmed(attempt)
+	return _result(name, doc.status, OUTCOME_CONFIRMATION_RESUMED, motif("confirmation_resumed"))
+
+
+def _attempt_for_send(doc, existing):
+	"""The attempt to commit before sending, or a refusal to answer instead.
+
+	A ``FailedBeforeSend`` attempt is re-armed rather than duplicated: the key is
+	what the unique constraint protects, so reusing the row keeps a single
+	attempt per content and a second caller still reloads it.
+	"""
+
+	try:
+		if existing:
+			attempt = frappe.get_doc(attempts.ATTEMPT_DOCTYPE, existing.get("name"))
+			attempts.rearm(attempt)
+			return attempt, None
+		return attempts.open_attempt(doc), None
+	except Exception as exc:
+		_remember_failure(doc.name, exc)
+		return None, _result(
+			doc.name,
+			_stored_status(doc.name),
+			OUTCOME_ERROR,
+			motif("attempt_not_persisted"),
+		)
+
+
+def _annotate(attempt, error_code) -> None:
+	"""Write an error code on the attempt, and never fail the deposit for it."""
+
+	try:
+		attempts.record_error(attempt, error_code=error_code)
+	except Exception:
+		pass
 
 
 def _remember_failure(name, exc) -> None:

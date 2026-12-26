@@ -50,7 +50,25 @@ What the double does and does not do:
 * it carries ``frappe.custom.doctype.custom_field.custom_field`` so the custom
   field of ``Timesheet Detail`` can be installed, keyed by ``(dt, fieldname)`` as
   ``create_custom_fields`` upserts it — a second installation updates the same
-  record and never adds a duplicate.
+  record and never adds a duplicate;
+* it applies the metadata's ``unique: 1`` columns as a unique index: the second
+  row carrying the same value is refused with ``DuplicateEntryError``, which is
+  *not* a ``ValidationError`` — a refusal written in ``validate`` and a refusal
+  produced by the index stay distinguishable, and an ``attempt_key`` cannot be
+  duplicated even if a caller forgot to look first;
+* it models the locking reads the deposit needs. ``frappe.get_doc(doctype, name,
+  for_update=True)``, ``frappe.db.get_value(..., for_update=True)`` and
+  ``get_all(..., for_update=True)`` record the row they lock in
+  :attr:`Store.locks` and refuse a row another session holds
+  (:class:`LockHeldError`): a single process cannot suspend a thread the way
+  ``SELECT … FOR UPDATE`` waits, so the wait is modelled as a refusal — what the
+  suite proves is that a caller which cannot hold the lock sends nothing at all.
+  ``frappe.db.commit()`` releases the session's locks, as ending a transaction
+  does, and is recorded in :attr:`Store.commits` so the order "stored before
+  sent" is readable;
+* it loads the attempt DocType and the socle module ``attempts.py`` beside the
+  declaration, so the persisted attempt, its state machine and the deposit run
+  against one ``frappe`` double and one set of tables.
 
 Every fixture value is fictive: a SIRET, an address, an identity and a NIR built
 for the person of the socle fixture (male, born 1970-01-01 in Paris, department
@@ -71,23 +89,34 @@ import frappe_filter_syntax as filter_syntax
 
 DPAE_DOCTYPE = "DPAE"
 ETABLISSEMENT_DOCTYPE = "Etablissement"
+ATTEMPT_DOCTYPE = "DPAE Deposit Attempt"
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 DOCTYPE_DIR = os.path.dirname(TESTS_DIR)
 ETABLISSEMENT_DIR = os.path.join(os.path.dirname(DOCTYPE_DIR), "etablissement")
+ATTEMPT_DIR = os.path.join(os.path.dirname(DOCTYPE_DIR), "dpae_deposit_attempt")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(DOCTYPE_DIR))))
+
+#: The attempt machinery of the socle: the key, the states and the writes.
+ATTEMPTS_MODULE = "hrms.hr.doctype.dpae.attempts"
+ATTEMPTS_PATH = os.path.join(DOCTYPE_DIR, "attempts.py")
+#: The dotted name the attempt controller imports its socle through.
+DPAE_MODULE = "hrms.hr.doctype.dpae.dpae"
 
 METADATA_PATHS = {
 	DPAE_DOCTYPE: os.path.join(DOCTYPE_DIR, "dpae.json"),
 	ETABLISSEMENT_DOCTYPE: os.path.join(ETABLISSEMENT_DIR, "etablissement.json"),
+	ATTEMPT_DOCTYPE: os.path.join(ATTEMPT_DIR, "dpae_deposit_attempt.json"),
 }
 CONTROLLER_PATHS = {
 	DPAE_DOCTYPE: os.path.join(DOCTYPE_DIR, "dpae.py"),
 	ETABLISSEMENT_DOCTYPE: os.path.join(ETABLISSEMENT_DIR, "etablissement.py"),
+	ATTEMPT_DOCTYPE: os.path.join(ATTEMPT_DIR, "dpae_deposit_attempt.py"),
 }
 CONTROLLER_MODULES = {
 	DPAE_DOCTYPE: "dpae_doctype_under_test",
 	ETABLISSEMENT_DOCTYPE: "etablissement_doctype_under_test",
+	ATTEMPT_DOCTYPE: "dpae_deposit_attempt_doctype_under_test",
 }
 
 #: The columns a filter may name on the DocTypes the harness has no JSON for.
@@ -220,6 +249,26 @@ class DoesNotExistError(FrappeException):
 	pass
 
 
+class DuplicateEntryError(FrappeException):
+	"""A ``unique`` column of the metadata already holds this value.
+
+	Frappe answers a duplicated unique index with this class, which is *not* a
+	``ValidationError``: the constraint fires at the database, after the
+	document's own checks. The double keeps that distinction, so a test can tell
+	a refusal written in ``validate`` from one the unique index produced.
+	"""
+
+
+class LockHeldError(FrappeException):
+	"""Another session holds the row lock a ``for_update`` read asked for.
+
+	A single-process double cannot suspend a thread the way ``SELECT … FOR
+	UPDATE`` blocks on a server, so the wait is modelled as this refusal: what
+	the caller must prove is that it sends nothing at all when it cannot hold
+	the lock.
+	"""
+
+
 class _dict(dict):
 	"""``frappe._dict``: a dict whose keys are also attributes."""
 
@@ -325,10 +374,15 @@ class FakeDB:
 			return None
 		return self._rows(doctype).get(name)
 
-	def get_value(self, doctype, name, field, as_dict=False):
+	def get_value(self, doctype, name, field, as_dict=False, for_update=False, **kwargs):
 		row = self._find(doctype, name)
 		if row is None:
 			return None
+		if for_update:
+			# A locking read is what serializes two submissions on the row they
+			# both want to read: the lock is taken before the row is handed back,
+			# so a second session cannot read a state that is about to change.
+			self.store.acquire_lock(doctype, row.get("name"))
 		if isinstance(field, str):
 			return row.get(field)
 		if as_dict or as_dict is None:
@@ -351,6 +405,12 @@ class FakeDB:
 		#: the query — a ``NULL`` branch really sent, not a Python fallback.
 		self.store.queries.append((doctype, filters))
 		rows = [row for row in self._rows(doctype).values() if self._matches(doctype, row, filters or {})]
+		if kwargs.get("for_update"):
+			# ``query.for_update()`` in Frappe: the rows come back locked, so a
+			# concurrent reader cannot compute against a state about to change.
+			self.store.locked_reads.append((doctype, filters))
+			for row in rows:
+				self.store.acquire_lock(doctype, row.get("name"))
 		limit = kwargs.get("limit_page_length")
 		if limit:
 			rows = rows[: int(limit)]
@@ -386,6 +446,11 @@ class FakeDB:
 		"""``frappe.db.rollback(save_point=...)``: restore the tables of that savepoint."""
 
 		if save_point is None:
+			# A whole-transaction rollback: the double keeps no journal, so it
+			# only records the call and drops the locks the failed transaction
+			# held, which is what the server does.
+			self.store.full_rollbacks.append(self.store.session_id)
+			self.store.release_locks()
 			return
 		self.store.rollbacks.append(save_point)
 		snapshot = self.store.savepoints.pop(save_point, None)
@@ -395,6 +460,19 @@ class FakeDB:
 			doctype: {name: dict(row) for name, row in rows.items()}
 			for doctype, rows in snapshot.items()
 		}
+
+	def commit(self):
+		"""``frappe.db.commit``: what is stored stays, and the row locks go.
+
+		The contract needs one here — ``SentUnknown`` is committed before the
+		outgoing call, in its own transaction — so the double records the commit
+		and releases every lock this session held, exactly as a server does when
+		the transaction ends. A test reads :attr:`Store.commits` to prove the
+		ordering: the row is stored *before* the transport is reached.
+		"""
+
+		self.store.commits.append(self.store.session_id)
+		self.store.release_locks()
 
 	def release_savepoint(self, save_point):
 		"""``frappe.db.release_savepoint``: drop the snapshot without restoring it.
@@ -508,7 +586,48 @@ class Store:
 		self.released_savepoints = []
 		#: ``(doctype, filters)`` of every ``get_all`` call, in order.
 		self.queries = []
+		#: ``(doctype, filters)`` of every locking ``get_all``, in order: a test
+		#: reads it to prove the read really asked for ``for_update``.
+		self.locked_reads = []
+		#: ``(doctype, name)`` a ``for_update`` read locked, in order.
+		self.lock_reads = []
+		#: Who holds which row lock: ``(doctype, name) -> session id``.
+		self.locks = {}
+		#: The session a call is made from. A test switches it to play two
+		#: concurrent callers against one double.
+		self.session_id = "session-1"
+		#: Sessions that committed, in order.
+		self.commits = []
+		#: Sessions that rolled a whole transaction back, in order.
+		self.full_rollbacks = []
 		self.db = FakeDB(self)
+
+	def acquire_lock(self, doctype, name) -> None:
+		"""Take the row lock of ``(doctype, name)``, or refuse it.
+
+		Held by another session: the read cannot proceed, exactly as a locking
+		read would wait — and here, refuse. Held by this session: re-entrant, as
+		one transaction may lock the same row twice.
+		"""
+
+		self.lock_reads.append((doctype, name))
+		key = (doctype, name)
+		holder = self.locks.get(key)
+		if holder is not None and holder != self.session_id:
+			raise LockHeldError(f"{doctype} {name} is locked by {holder}")
+		self.locks[key] = self.session_id
+
+	def release_locks(self) -> None:
+		"""Drop every lock the current session holds, as a commit or rollback does."""
+
+		for key, holder in list(self.locks.items()):
+			if holder == self.session_id:
+				self.locks.pop(key, None)
+
+	def act_as_session(self, session_id: str) -> None:
+		"""Play the next calls from another session, keeping the same rows."""
+
+		self.session_id = session_id
 
 	def meta_for(self, doctype) -> dict:
 		meta = self.metadata.get(doctype)
@@ -626,6 +745,7 @@ class Store:
 			(ETABLISSEMENT_DOCTYPE, INACTIVE_ETABLISSEMENT, "motdepasse"): FICTIVE_PASSWORD,
 		}
 		self.tables[DPAE_DOCTYPE] = {}
+		self.tables[ATTEMPT_DOCTYPE] = {}
 		self._seed_tables = {
 			doctype: {name: dict(row) for name, row in rows.items()}
 			for doctype, rows in self.tables.items()
@@ -639,6 +759,7 @@ class Store:
 		for doctype, rows in self._seed_tables.items():
 			self.tables[doctype] = {name: dict(row) for name, row in rows.items()}
 		self.tables[DPAE_DOCTYPE] = {}
+		self.tables[ATTEMPT_DOCTYPE] = {}
 		self.auth = dict(self._seed_auth)
 		self.log_lines.clear()
 		self.versions.clear()
@@ -650,6 +771,12 @@ class Store:
 		self.rollbacks.clear()
 		self.released_savepoints.clear()
 		self.queries.clear()
+		self.locked_reads.clear()
+		self.lock_reads.clear()
+		self.locks.clear()
+		self.session_id = "session-1"
+		self.commits.clear()
+		self.full_rollbacks.clear()
 
 	# -- frappe entry points -------------------------------------------------
 	def create_custom_fields(self, fields, ignore_validate=False, **kwargs):
@@ -679,7 +806,23 @@ class Store:
 			raise PermissionError(msg or f"not permitted for roles {sorted(allowed)}")
 
 	def has_permission(self, doctype, ptype="read", doc=None, throw=False, **kwargs):
-		granted = bool({"HR User", "HR Manager", "System Manager"} & self.session_roles)
+		"""The permission the DocType's own ``permissions`` table grants.
+
+		Read from the real JSON when the harness holds it — the attempt DocType
+		grants an HR Manager ``create``/``write`` (the deposit writes a row in
+		that session) and an HR User nothing but ``read`` — and from the roles of
+		the fixtures otherwise, which is what the older suites assert.
+		"""
+
+		meta = self.metadata.get(doctype)
+		if meta is None:
+			granted = bool({"HR User", "HR Manager", "System Manager"} & self.session_roles)
+		else:
+			flag = {"submit": "submit", "cancel": "cancel"}.get(ptype, ptype)
+			granted = any(
+				permission.get("role") in self.session_roles and permission.get(flag)
+				for permission in meta.get("permissions") or []
+			)
 		if not granted and throw:
 			raise PermissionError(f"no {ptype} permission on {doctype}")
 		return granted
@@ -718,6 +861,11 @@ class Store:
 		row = self.tables.get(doctype, {}).get(name)
 		if row is None:
 			raise DoesNotExistError(f"{doctype} {name} not found")
+		if kwargs.get("for_update"):
+			# ``frappe.get_doc(doctype, name, for_update=True)``, the form ERPNext
+			# itself uses before it commits against a row: the document is handed
+			# back with the row locked for the rest of the transaction.
+			self.acquire_lock(doctype, name)
 		doc = self.new_doc(doctype)
 		for key, value in row.items():
 			setattr(doc, key, value)
@@ -731,10 +879,24 @@ class Store:
 		return value
 
 	def _autoname(self, doctype) -> str:
-		"""The two series the double seeds: ``DPAE-<year>-`` and ``ETB-``."""
+		"""The name Frappe builds from the metadata's own ``autoname`` pattern.
+
+		Read from the real JSON, so a series the DocType does not declare cannot
+		be invented here: ``DPAE-.YYYY.-.#####`` for a declaration, ``ETB-.#####``
+		for an establishment and ``DPAE-ATT-.#####`` for a deposit attempt. The
+		series counter is kept per rendered prefix, as ``tabSeries`` does.
+		"""
 
 		year = datetime.date.today().year
-		prefix = {DPAE_DOCTYPE: f"DPAE-{year}", ETABLISSEMENT_DOCTYPE: "ETB"}.get(doctype, doctype)
+		pattern = (self.meta_for(doctype).get("autoname") or "").strip()
+		if not pattern.endswith(".#####"):
+			pattern = f"{doctype}-.#####".replace(" ", "-")
+		prefix = (
+			pattern[: -len(".#####")]
+			.replace("-.YYYY.-", f"-{year}-")
+			.replace(".YYYY.", f"-{year}")
+			.strip("-")
+		)
 		self._series[prefix] = self._series.get(prefix, 0) + 1
 		return f"{prefix}-{self._series[prefix]:05d}"
 
@@ -785,10 +947,35 @@ class Store:
 			if key != "flags" and not key.startswith("_")
 		}
 		row.update({"doctype": doctype, "docstatus": 0, "creation": f"{_nowdate()} 00:00:00"})
+		self._check_unique(doctype, meta, row)
 		self.tables.setdefault(doctype, {})[doc.name] = row
 		self.record_version(row, meta)
 		self.run_after_save_hooks(doc, is_new)
 		return doc
+
+	def _check_unique(self, doctype, meta, row) -> None:
+		"""Raise when a ``unique`` column already holds the value being stored.
+
+		The metadata's ``unique: 1`` is a unique index on the server: it refuses
+		the *second* row, whatever the controller checked before. The double
+		applies the same rule, so a suite can prove that the constraint — and not
+		only a prior read — is what keeps one attempt per content.
+		"""
+
+		name = row.get("name")
+		for field in meta["fields"]:
+			if not field.get("unique"):
+				continue
+			value = row.get(field["fieldname"])
+			if value in (None, ""):
+				continue
+			for stored_name, stored in self.tables.get(doctype, {}).items():
+				if stored_name == name:
+					continue
+				if stored.get(field["fieldname"]) == value:
+					raise DuplicateEntryError(
+						f"{doctype}: {field['fieldname']} {value!r} already stored in {stored_name}"
+					)
 
 	def run_after_save_hooks(self, doc, is_new: bool) -> None:
 		"""The hooks Frappe runs once the row is stored, in its own order.
@@ -859,6 +1046,43 @@ def _load_controller(doctype: str):
 	return module
 
 
+def _controller_class(module, doctype: str):
+	"""The controller class a DocType module declares.
+
+	Frappe names the class after the DocType with its spaces removed —
+	``SalesOrder`` for ``Sales Order``, ``DPAEDepositAttempt`` for ``DPAE Deposit
+	Attempt`` — so the double resolves it the same way instead of guessing.
+	"""
+
+	klass = getattr(module, doctype.replace(" ", ""), None)
+	if klass is None:
+		raise AttributeError(f"{module.__name__} declares no controller for {doctype}")
+	return klass
+
+
+def _load_socle_module(name: str, path: str):
+	"""Load a socle module by file path, under its real dotted name.
+
+	``attempts.py`` is imported by its dotted name by both the attempt controller
+	and the bulk module, so it is registered in ``sys.modules`` under that name
+	before it is executed: one module object, one ``frappe`` double.
+	"""
+
+	if not os.path.exists(path):
+		raise ImportError(f"the socle module is missing: {path}")
+
+	spec = importlib.util.spec_from_file_location(name, path)
+	module = importlib.util.module_from_spec(spec)
+	sys.modules[name] = module
+	spec.loader.exec_module(module)
+	# ``from hrms.hr.doctype.dpae import attempts`` reads the attribute of the
+	# package, which a module registered by hand does not carry.
+	parent, _, child = name.rpartition(".")
+	if parent in sys.modules:
+		setattr(sys.modules[parent], child, module)
+	return module
+
+
 def install():
 	"""Install the Frappe double, load the controllers and return the store.
 
@@ -892,7 +1116,8 @@ def install():
 	frappe.MandatoryError = MandatoryError
 	frappe.PermissionError = PermissionError
 	frappe.DoesNotExistError = DoesNotExistError
-	frappe.DuplicateEntryError = ValidationError
+	frappe.DuplicateEntryError = DuplicateEntryError
+	frappe.LockHeldError = LockHeldError
 
 	utils = types.ModuleType("frappe.utils")
 	utils.getdate = _getdate
@@ -934,10 +1159,23 @@ def install():
 
 	load_socle()
 
+	# The attempt controller imports its state machine through the dotted name of
+	# the declaration controller, so the module the harness loaded by file path is
+	# bound to that name first: one ``frappe`` double, one set of tables.
+	sys.modules.setdefault("hrms.hr.doctype.dpae", importlib.import_module("hrms.hr.doctype.dpae"))
+	sys.modules[DPAE_MODULE] = _load_controller(DPAE_DOCTYPE)
+	#: The attempt machinery of the socle, loaded after the controller it imports
+	#: and before the attempt controller, so both share one module object.
+	store.attempts = _load_socle_module(ATTEMPTS_MODULE, ATTEMPTS_PATH)
+
 	store.controllers = {}
 	for doctype in CONTROLLER_PATHS:
+		if doctype == DPAE_DOCTYPE:
+			store.controllers[doctype] = sys.modules[DPAE_MODULE]
+			store.doctype_classes[doctype] = _controller_class(store.controllers[doctype], doctype)
+			continue
 		module = _load_controller(doctype)
-		store.doctype_classes[doctype] = getattr(module, doctype)
+		store.doctype_classes[doctype] = _controller_class(module, doctype)
 		store.controllers[doctype] = module
 	#: The ``DPAE`` controller module, kept under its historical name.
 	store.controller = store.controllers[DPAE_DOCTYPE]
