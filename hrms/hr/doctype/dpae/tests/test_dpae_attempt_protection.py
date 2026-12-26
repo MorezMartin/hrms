@@ -35,7 +35,6 @@ Every fixture is fictive and no test opens a socket.
 
 from __future__ import annotations
 
-import glob
 import inspect
 import os
 import re
@@ -48,6 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dpae_bulk_support as support
 import dpae_doctype_harness as harness
+import frappe_source
 
 STORE = support.STORE
 BULK = support.BULK
@@ -425,6 +425,25 @@ class AtomicConfirmationTest(ProtectionTestCase):
 
 		return mock.patch.object(self.attempts, "record_confirmed", side_effect=refuse)
 
+	def refuse_release(self):
+		"""Make ``release_savepoint`` fail for the deposit's own savepoint only.
+
+		``confirm_declaration`` releases an inner savepoint of its own; that one
+		still succeeds here, so what the test exercises is precisely the outer
+		release — the one the deposit owns and used to call from the ``else``
+		branch of a ``try``, where no ``except`` of that ``try`` can see it.
+		"""
+
+		target = self.bulk.DEPOSIT_CONFIRMATION_SAVEPOINT
+		real = self.store.db.release_savepoint
+
+		def refuse(save_point):
+			if save_point == target:
+				raise harness.FrappeException("libération du savepoint refusée")
+			return real(save_point)
+
+		return mock.patch.object(self.store.db, "release_savepoint", side_effect=refuse)
+
 	def test_a_failed_record_confirmed_restores_the_declaration_and_the_parent(self):
 		"""The defect of ``bulk.py:983``: ``Déclaré`` next to a pending attempt."""
 
@@ -572,6 +591,83 @@ class AtomicConfirmationTest(ProtectionTestCase):
 		self.assertEqual(self.line()["status"], "Declared")
 		self.assertEqual(self.sheet()["status"], "Declared")
 
+	def test_a_failed_release_rolls_the_whole_act_back(self):
+		"""A refused ``release_savepoint`` is a failure of the act, not a footnote.
+
+		``close()`` used to run in the ``else`` branch of the ``try``: an
+		exception raised there is not seen by that ``try``'s ``except`` clauses,
+		so nothing rolled back and the declaration stayed ``Déclaré`` beside an
+		attempt still ``AcceptedPendingConfirmation``.
+		"""
+
+		doc = self.valid()
+		transport, _validator = self.arm()
+
+		with self.refuse_release():
+			result = self.deposit(doc.name)
+
+		self.assertEqual(len(transport.flows), 1)
+		self.assertEqual(result["outcome"], "error")
+		self.assertIn(result["reason"], self.bulk.REASONS.values())
+		# No ``Déclaré`` left, and the parent not promoted either.
+		self.assertEqual(self.declaration_status(doc.name), "Validé")
+		self.assertEqual(self.line()["status"], "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.state(), "AcceptedPendingConfirmation")
+		self.assertIn(self.bulk.DEPOSIT_CONFIRMATION_SAVEPOINT, self.store.rollbacks)
+
+	def test_a_failed_release_on_the_resumption_restores_the_act(self):
+		"""The same refusal, reached through the resumption, with no new flow."""
+
+		doc = self.valid()
+		establishment = dict(
+			self.store.tables[harness.ETABLISSEMENT_DOCTYPE][harness.ETABLISSEMENT]
+		)
+
+		def sabotage():
+			self.store.tables[harness.ETABLISSEMENT_DOCTYPE].pop(harness.ETABLISSEMENT, None)
+
+		transport = Transport(before=sabotage)
+		self.arm(transport=transport)
+		first = self.deposit(doc.name)
+
+		self.assertEqual(first["outcome"], "error")
+		self.assertEqual(self.state(), "AcceptedPendingConfirmation")
+
+		self.store.tables[harness.ETABLISSEMENT_DOCTYPE][harness.ETABLISSEMENT] = establishment
+		self.store.rollbacks.clear()
+
+		with self.refuse_release():
+			second = self.deposit(doc.name)
+
+		self.assertEqual(len(transport.flows), 1)
+		self.assertEqual(second["outcome"], "error")
+		self.assertEqual(self.declaration_status(doc.name), "Validé")
+		self.assertEqual(self.line()["status"], "Draft")
+		self.assertEqual(self.sheet()["status"], "Draft")
+		self.assertEqual(self.state(), "AcceptedPendingConfirmation")
+		self.assertIn(self.bulk.DEPOSIT_CONFIRMATION_SAVEPOINT, self.store.rollbacks)
+
+	def test_a_failed_release_leaves_the_deposit_resumable(self):
+		"""What the rollback preserves: the acceptance, so no flow is re-sent."""
+
+		doc = self.valid()
+		transport, _validator = self.arm()
+
+		with self.refuse_release():
+			self.deposit(doc.name)
+
+		self.assertEqual(self.state(), "AcceptedPendingConfirmation")
+		self.assertEqual(len(transport.flows), 1)
+
+		# The reference survived the rollback, so the retry confirms locally.
+		third = self.deposit(doc.name)
+
+		self.assertEqual(len(transport.flows), 1)
+		self.assertEqual(third["outcome"], "confirmation_resumed")
+		self.assertEqual(self.state(), "Confirmed")
+		self.assertEqual(self.declaration_status(doc.name), "Déclaré")
+
 	def test_the_two_paths_share_one_savepoint_name(self):
 		"""The deposit and the resumption cannot drift apart on the transaction."""
 
@@ -579,8 +675,11 @@ class AtomicConfirmationTest(ProtectionTestCase):
 			with self.subTest(function=function.__name__):
 				source = inspect.getsource(function)
 				self.assertIn("_Confirmation()", source)
-				self.assertIn("confirmation.undo()", source)
-				self.assertIn("confirmation.close()", source)
+				# The savepoint is entered, never closed by hand: only the context
+				# manager undoes the act on a refused release as well.
+				self.assertIn("with confirmation:", source)
+				self.assertNotIn("confirmation.undo()", source)
+				self.assertNotIn("confirmation.close()", source)
 
 
 def _read(path: str) -> str:
@@ -591,30 +690,16 @@ def _read(path: str) -> str:
 
 
 def _frappe_root():
-	"""The ``frappe`` package directory of a local tree, or ``None``.
+	"""The ``frappe`` package directory of an authorised checkout, or ``None``.
 
-	A read-only lookup: an environment variable first, then the benches and
-	checkouts this forge keeps, bounded to a couple of globs. No network call,
-	and no tree is required for the suite to mean something — the static check
-	above stands on its own.
+	Delegated to :mod:`frappe_source`: ``FRAPPE_SOURCE`` first, then a bounded
+	search inside the workspace root this repository lives in, with links
+	resolved and candidates outside that root dropped. No network call, and no
+	tree is required for the suite to mean something — the static check above
+	stands on its own.
 	"""
 
-	candidates = [
-		os.environ.get("FRAPPE_SOURCE"),
-		"/opt/data/work/frappe-bench-replay/apps/frappe",
-	]
-	for pattern in ("/opt/data/work/*/apps/frappe", "/opt/data/work/*/frappe"):
-		candidates.extend(sorted(glob.glob(pattern)))
-
-	for candidate in candidates:
-		if not candidate:
-			continue
-		package = os.path.join(candidate, "frappe")
-		if os.path.exists(os.path.join(package, "database", "database.py")):
-			return package
-		if os.path.exists(os.path.join(candidate, "database", "database.py")):
-			return candidate
-	return None
+	return frappe_source.package_root()
 
 
 def _parameters_of(source: str, function: str) -> str:

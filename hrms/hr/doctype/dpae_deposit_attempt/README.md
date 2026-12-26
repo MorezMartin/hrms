@@ -153,13 +153,21 @@ Deux points de rupture sont volontairement asymétriques :
 
 La confirmation locale, sa projection de ligne, la promotion du parent et le
 passage à `Confirmed` forment **un seul acte** : `_deposit_one` et
-`_resume_confirmation` ouvrent tous deux le savepoint
+`_resume_confirmation` entrent tous deux dans le même gestionnaire de contexte
+(`_Confirmation`, `with confirmation:`) qui détient
 `DEPOSIT_CONFIRMATION_SAVEPOINT` autour de `confirm_declaration` **et** de
-`record_confirmed`, et ne le libèrent qu'à la fin. Si `record_confirmed` — ou
-l'écriture du DPAE, de sa ligne ou du parent — échoue, le rollback annule les
+`record_confirmed`, et ne le libère qu'à la fin. Si `record_confirmed` — ou
+l'écriture du DPAE, de sa ligne ou du parent — échoue, `__exit__` annule les
 quatre ensemble et l'exception remonte : il ne reste jamais un DPAE `Déclaré`
 avec une tentative encore `AcceptedPendingConfirmation`, état qu'aucune reprise
 ne pourrait réparer (le DPAE n'étant plus `Validé`, la confirmation refuserait).
+
+L'échec de la **libération** du savepoint est traité comme un échec de l'acte :
+`close()` rappelle le rollback avant de propager l'exception. C'est ce qui
+justifie le gestionnaire de contexte — un `close()` placé dans la branche `else`
+d'un `try` échapperait à ses `except`, et les quatre écritures resteraient
+partiellement commitées.
+
 Le savepoint est ouvert **après** le commit de `AcceptedPendingConfirmation` :
 un `COMMIT` libère les savepoints de la transaction, et un savepoint ouvert
 avant lui ne restaurait plus rien — c'est cette contrainte que le double du
@@ -177,13 +185,27 @@ l'absence de flux et de NIR dans la tentative et dans la réponse.
 tentative n'y existe, son `bulk.py` n'a aucune consultation de tentative, et le
 même scénario de réponse perdue y envoie **deux** flux au lieu d'un.
 
-`.../test_dpae_attempt_protection.py` sonde les trois protections de ce socle :
+`.../test_dpae_attempt_protection.py` sonde les protections de ce socle :
 édition manuelle `SentUnknown` → `Confirmed` refusée (permission, jeton et
 machine d'état, y compris avec `Administrator` et `ignore_permissions`),
 suppression refusée, changement de `dpae`/`attempt_key`/`payload_hash` refusé,
 verrou demandé à une API qui le supporte (signature comparée au source Frappe),
-et échec forcé de `record_confirmed` — y compris une écriture qui casse
-*pendant* le `save` — sans laisser de DPAE `Déclaré` ni de parent promu.
+échec forcé de `record_confirmed` et **échec forcé de `release_savepoint`** —
+sur le dépôt comme sur la reprise — sans laisser de DPAE `Déclaré` ni de parent
+promu.
+
+`.../test_dpae_scope_hygiene.py` lit le diff du paquet contre `0f43d63b…` et
+refuse toute référence à un arbre hors périmètre : la racine de travail
+interdite, ses voisines, le répertoire temporaire système, ou tout chemin absolu
+sous la racine de données qui ne serait pas sous `workspaces/`. Les motifs sont
+assemblés par fragments pour que le scan, qui se lit lui-même, ne se signale pas.
+
+Les contrôles qui lisent le source Frappe n'utilisent que des arbres
+**autorisés** : `DPAE_FRAPPE_QUERY` (chemin de `frappe/database/query.py`) et
+`FRAPPE_SOURCE` (paquet `frappe` ou bench `apps/frappe`), sinon une recherche
+bornée sous la racine de workspace, liens résolus et candidats extérieurs
+écartés. Aucun chemin absolu n'est écrit dans le code livré, et l'absence de
+checkout fait *sauter* le contrôle, jamais deviner.
 
 ## Limites — bench et Frappe
 

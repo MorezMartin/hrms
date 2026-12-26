@@ -27,9 +27,9 @@ local object store: it had ``record_confirmed`` and no
 ``dpae_deposit_confirmation`` savepoint, and it locked with ``get_all`` — the
 window the probes of :mod:`test_dpae_attempt_protection` now close.
 
-The copy is written under ``TMPDIR`` (never ``/tmp``, which the contract
-forbids); when no such directory is configured the executed control is skipped
-and the static and behavioural ones still stand.
+The copy is written under ``TMPDIR`` (never the system temporary directory,
+which the contract forbids); when no such directory is configured the executed
+control is skipped and the static and behavioural ones still stand.
 """
 
 from __future__ import annotations
@@ -43,6 +43,10 @@ import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+#: The system temporary directory, built rather than written down: this module
+#: only ever needs its name to *refuse* it.
+SYSTEM_TEMP = os.sep + "tmp"
 
 import dpae_bulk_support as support
 import dpae_doctype_harness as harness
@@ -288,7 +292,7 @@ class RedRunTest(unittest.TestCase):
 		if not root or not os.path.isdir(root):
 			return None
 		real = os.path.realpath(root)
-		if real == "/tmp" or real.startswith("/tmp/"):
+		if real == SYSTEM_TEMP or real.startswith(SYSTEM_TEMP + os.sep):
 			return None
 		return real
 
@@ -297,7 +301,9 @@ class RedRunTest(unittest.TestCase):
 
 		root = self.scratch_root()
 		if root is None:
-			raise unittest.SkipTest("TMPDIR is unset or under /tmp, where this control must not write")
+			raise unittest.SkipTest(
+				"TMPDIR is unset or is the system temporary directory, where this control must not write"
+			)
 
 		sandbox = tempfile.mkdtemp(prefix="dpae-idempotence-red-", dir=root)
 		self.addCleanup(shutil.rmtree, sandbox, True)

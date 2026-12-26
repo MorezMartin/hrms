@@ -16,7 +16,6 @@ the ``Sales Order HR`` period button.
 
 from __future__ import annotations
 
-import glob
 import json
 import os
 import socket
@@ -27,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dpae_bulk_support as support
 import dpae_doctype_harness as harness
+import frappe_source
 
 STORE = support.STORE
 BULK = support.BULK
@@ -253,25 +253,16 @@ class PeriodTest(BulkTestCase):
 
 
 def _frappe_query_path():
-	"""The real ``frappe/database/query.py``, when this machine has one.
+	"""The real ``frappe/database/query.py`` of an authorised checkout, or ``None``.
 
-	``DPAE_FRAPPE_QUERY`` names it explicitly; otherwise the bench layout is
-	tried — ``apps/hrms`` next to ``apps/frappe``. ``None`` means the parseur is
-	not available here and the real-parser control is skipped, never faked.
+	Delegated to :mod:`frappe_source`, which honours ``DPAE_FRAPPE_QUERY`` and
+	searches only inside the workspace root this repository lives in: no path
+	outside it is ever read, and a symlink pointing elsewhere is dropped.
+	``None`` means the parseur is not available here and the real-parser control
+	is skipped, never faked.
 	"""
 
-	explicit = os.environ.get("DPAE_FRAPPE_QUERY")
-	candidates = [explicit] if explicit else []
-	candidates.append(os.path.join(os.path.dirname(REPO_ROOT), "frappe", "database", "query.py"))
-	# The benches this forge keeps outside the workspace, read-only: a checkout
-	# that is present must be used, otherwise the control skips while a parser
-	# sits on the same machine and the "not available" message would be a lie.
-	for pattern in ("/opt/data/work/*/apps/frappe/database/query.py", "/opt/data/work/*/frappe/database/query.py"):
-		candidates.extend(sorted(glob.glob(pattern)))
-	for candidate in candidates:
-		if candidate and os.path.isfile(candidate):
-			return candidate
-	return None
+	return frappe_source.query_path()
 
 
 class RealFrappeParserTest(unittest.TestCase):

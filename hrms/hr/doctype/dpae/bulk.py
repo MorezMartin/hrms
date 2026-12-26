@@ -837,28 +837,70 @@ class _Confirmation:
 	confirmation — that is what makes a resumption possible — and
 	``frappe.db.commit()`` releases every savepoint of the transaction, so a
 	savepoint opened before that commit would have nothing left to roll back to.
+
+	It is a context manager, and that is what makes the act whole: an exception
+	*inside* the block is undone by :meth:`undo`, and so is an exception raised
+	while *releasing* the savepoint at the end. A release that fails is a failure
+	of the act like any other — the rows it would have released are still
+	uncommitted, neither released nor undone — so :meth:`close` rolls them back
+	before re-raising. Writing ``with confirmation:`` is therefore the only way
+	to use it: a bare ``close()`` in the ``else`` branch of a ``try`` would let a
+	refused release escape with the declaration left ``Déclaré``.
 	"""
 
 	def __init__(self):
 		self.opened = False
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, exc_type, exc, traceback):
+		if exc_type is not None:
+			# The act failed: put the declaration, its line, the parent and the
+			# attempt back together, then let the refusal reach the caller.
+			self.undo()
+			return False
+		# The act reached its end: release the savepoint, and roll the act back
+		# if the release itself fails.
+		self.close()
+		return False
 
 	def open(self) -> None:
 		frappe.db.savepoint(DEPOSIT_CONFIRMATION_SAVEPOINT)
 		self.opened = True
 
 	def close(self) -> None:
-		"""Release it: the confirmation reached its end, nothing is left to undo."""
+		"""Release the savepoint; a release that fails undoes the act first.
 
-		if self.opened:
+		``release_savepoint`` can refuse — a connection lost between the write and
+		the release, a savepoint the server no longer holds. Leaving that
+		exception to propagate on its own would commit nothing but roll nothing
+		back either: the declaration would stay ``Déclaré`` with the attempt still
+		``AcceptedPendingConfirmation``. So the rollback runs here, and the
+		release failure is the error the caller finally sees.
+		"""
+
+		if not self.opened:
+			return
+		try:
 			frappe.db.release_savepoint(DEPOSIT_CONFIRMATION_SAVEPOINT)
-			self.opened = False
+		except BaseException:
+			try:
+				self.undo()
+			except Exception:
+				# The rollback could not be issued either. The release failure is
+				# still the one that explains why, so it is what propagates.
+				pass
+			raise
+		self.opened = False
 
 	def undo(self) -> None:
 		"""Take the declaration, its line, the parent and the attempt back together."""
 
-		if self.opened:
-			frappe.db.rollback(save_point=DEPOSIT_CONFIRMATION_SAVEPOINT)
-			self.opened = False
+		if not self.opened:
+			return
+		self.opened = False
+		frappe.db.rollback(save_point=DEPOSIT_CONFIRMATION_SAVEPOINT)
 
 
 def _deposit_one(name: str) -> dict:
@@ -990,17 +1032,21 @@ def _deposit_one(name: str) -> dict:
 
 		try:
 			# ``validate_deposit_answer`` is the only path to ``Déclaré``: it
-			# applies the validator, builds the proof and only then confirms.
-			proof = validate_deposit_answer(
-				response, doc, on_accepted=record_acceptance, on_refused=record_refusal
-			)
-			if proof is not None:
-				# Inside the confirmation's own savepoint: an attempt that cannot
-				# be marked ``Confirmed`` takes the declaration, its projection
-				# and the parent promotion back with it.
-				attempts.record_confirmed(attempt)
+			# applies the validator, builds the proof and only then confirms. The
+			# context manager owns the savepoint, so an exception inside the act
+			# and a release of that savepoint which itself refuses both roll the
+			# declaration, its line, the parent and the attempt back together
+			# before the refusal propagates.
+			with confirmation:
+				proof = validate_deposit_answer(
+					response, doc, on_accepted=record_acceptance, on_refused=record_refusal
+				)
+				if proof is not None:
+					# Inside the confirmation's own savepoint: an attempt that
+					# cannot be marked ``Confirmed`` takes the declaration, its
+					# projection and the parent promotion back with it.
+					attempts.record_confirmed(attempt)
 		except AcceptanceNotRecorded as exc:
-			confirmation.undo()
 			_annotate(attempt, attempts.ERROR_ANSWER_REFUSED)
 			_remember_failure(name, exc)
 			return _result(
@@ -1010,18 +1056,15 @@ def _deposit_one(name: str) -> dict:
 				motif("answer_not_recorded"),
 			)
 		except Exception as exc:
-			# The answer was accepted, the local confirmation or the attempt
-			# write refused: the savepoint puts the declaration back to
-			# ``Validé`` and keeps the accepted attempt pending, so a retry
-			# confirms without resending.
-			confirmation.undo()
+			# The answer was accepted, and the local confirmation, the attempt
+			# write or the savepoint release refused: the savepoint has already
+			# put the declaration back to ``Validé`` and kept the accepted attempt
+			# pending, so a retry confirms without resending.
 			_annotate(
 				attempt,
 				attempts.ERROR_CONFIRMATION_FAILED if accepted else attempts.ERROR_ANSWER_REFUSED,
 			)
 			raise exc
-		else:
-			confirmation.close()
 
 		if proof is None:
 			if refused:
@@ -1102,16 +1145,14 @@ def _resume_confirmation(name, existing) -> dict:
 		doc = frappe.get_doc("DPAE", name)
 		proof = DepositProof(_PROOF_TOKEN, existing.get("transport_reference"))
 		confirmation.open()
-		try:
+		# The same context manager as the deposit: a refused confirmation and a
+		# refused release of the savepoint both undo the declaration, its line,
+		# the parent promotion and the attempt together.
+		with confirmation:
 			confirm_deposit(doc, proof)
 			attempts.record_confirmed(
 				frappe.get_doc(attempts.ATTEMPT_DOCTYPE, existing.get("name"))
 			)
-		except Exception:
-			confirmation.undo()
-			raise
-		else:
-			confirmation.close()
 	except Exception as exc:
 		_remember_failure(name, exc)
 		return _result(name, _stored_status(name), OUTCOME_ERROR, _reason(exc))
