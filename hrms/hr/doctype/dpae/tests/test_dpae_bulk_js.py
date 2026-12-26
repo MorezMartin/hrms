@@ -181,6 +181,48 @@ class ListDepositTest(JsAssetTestCase):
 		self.assertIn("Déclaré", message)
 		self.assertIn("Validé", message)
 
+	def test_the_list_script_shows_each_outcome(self):
+		"""``transport_required`` and its siblings are displayed, per DPAE."""
+
+		outcomes = ("transport_required", "validation_required", "reconciliation_required")
+		answer = {
+			"message": {
+				"results": [
+					{"dpae": f"DPAE-2026-0000{index}", "outcome": outcome, "status": "Validé"}
+					for index, outcome in enumerate(outcomes, start=1)
+				]
+			}
+		}
+		run = self.run_asset("list", checked=["DPAE-2026-00001"], answer=answer)
+		message = run["msgprints"][0]["message"]
+		for outcome in outcomes:
+			with self.subTest(outcome=outcome):
+				self.assertIn(outcome, message)
+		self.assertIn("Validé", message)
+
+	def test_the_list_script_offers_no_retry_for_an_unknown_answer(self):
+		"""``reconciliation_required`` stays a human decision: no second button."""
+
+		answer = {
+			"message": {
+				"results": [
+					{
+						"dpae": "DPAE-2026-00001",
+						"outcome": "reconciliation_required",
+						"status": "Validé",
+						"reason": "réconciliation obligatoire",
+					}
+				]
+			}
+		}
+		run = self.run_asset("list", checked=["DPAE-2026-00001"], answer=answer)
+		self.assertEqual(run["result"]["buttons"], ["Déposer les DPAE sélectionnés"])
+		self.assertEqual(len(run["calls"]), 1)
+		message = run["msgprints"][0]["message"]
+		for forbidden in ("Relancer", "Réessayer", "retry", "Renvoyer"):
+			with self.subTest(forbidden=forbidden):
+				self.assertNotIn(forbidden, message)
+
 	def test_the_list_script_refuses_an_empty_selection(self):
 		run = self.run_asset("list", checked=[])
 		self.assertEqual(run["calls"], [])

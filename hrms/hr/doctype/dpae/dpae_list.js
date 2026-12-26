@@ -27,8 +27,16 @@ function dpae_deposit_details(results) {
 		.map((row) => {
 			const name = dpae_text(row.dpae || "");
 			const status = dpae_text(row.status || "");
+			// The outcome is the server's word on what happened to that DPAE —
+			// ``transport_required``, ``validation_required``,
+			// ``reconciliation_required``, ``deposited``… — and it is shown for
+			// each one, beside the stored status. A ``reconciliation_required``
+			// is an operator decision, so nothing here offers to resend: no
+			// button, no retry, no second call.
+			const outcome = dpae_text(row.outcome || "");
 			const motif = dpae_text(row.reason || "");
-			return `<li><b>${name}</b> — ${status}${motif ? ` — ${motif}` : ""}</li>`;
+			const details = [status, outcome, motif].filter(Boolean).join(" — ");
+			return `<li><b>${name}</b> — ${details}</li>`;
 		})
 		.join("");
 }
