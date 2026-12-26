@@ -29,9 +29,13 @@ apart: the flow, the transport and the proof.
 * A flow is built with ``Test.Indicator = 1`` and a real-mode flow is refused
   before it could be sent; ``allow_real_deposit`` is never set by this package.
 * The transport (:func:`set_deposit_transport`, module-level, never whitelisted)
-  answers a :class:`DepositResponse`: the raw HTTP status, headers and body the
-  service returned. It carries **no** acceptance and **no** proof — a transport
-  can only say what the socket got.
+  answers a :class:`DepositResponse`: the raw HTTP status, headers, body and
+  inflated payload the service returned. It carries **no** acceptance and **no**
+  proof — a transport can only say what the socket got. A selection may mix
+  establishments, so the adapter is resolved per declaration through
+  :func:`transport_for` and the declaration's *stored* ``etablissement``: a flow
+  is never sent with another establishment's account, and an establishment
+  without an adapter answers ``transport_required`` without sending.
 * A separate validator (:func:`set_deposit_validator`, module-level, never
   whitelisted) applies the confirmed response contract to that raw answer.
   :func:`validate_deposit_answer` — non-whitelisted too — runs it, builds a
@@ -155,6 +159,9 @@ REASONS = {
 	"unknown_dpae": "la déclaration demandée n'existe pas",
 	"status_not_eligible": "statut {status} : seules les déclarations Validé sont déposées",
 	"transport_required": "aucun transport URSSAF configuré côté serveur : aucun dépôt n'a été tenté",
+	"etablissement_transport_required": (
+		"aucun transport configuré pour l'établissement {etablissement} : aucun dépôt n'a été tenté"
+	),
 	"validator_required": ("aucun validateur de réponse confirmé côté serveur : aucun dépôt n'a été tenté"),
 	"answer_invalid": "le transport n'a pas retourné une réponse HTTP brute exploitable",
 	"answer_refused": "la réponse du service n'a pas été validée par le contrat de réponse",
@@ -511,8 +518,12 @@ def _lines_of(sheets: dict) -> list[dict]:
 class DepositResponse:
 	"""The raw HTTP answer of the service for one flow, and nothing else.
 
-	``status_code``, ``headers`` and ``body`` are what the socket returned. The
-	class carries **no** ``accepted`` flag and **no** proof, by construction: a
+	``status_code``, ``headers`` and ``body`` are what the socket returned;
+	``payload`` is the document to read — the body once a
+	``Content-Encoding: gzip`` was inflated, the body itself when it was not.
+	The two are kept apart on purpose: the raw bytes prove what arrived, the
+	payload is what a validator parses, and neither is an acceptance. The class
+	carries **no** ``accepted`` flag and **no** proof, by construction: a
 	transport reports what the service answered, it never decides whether the
 	declaration is true. Only :func:`validate_deposit_answer` reads this object,
 	and only through the confirmed response contract.
@@ -521,15 +532,21 @@ class DepositResponse:
 	it is not a log line either.
 	"""
 
-	__slots__ = ("body", "headers", "status_code")
+	__slots__ = ("body", "headers", "payload", "status_code")
 
-	def __init__(self, status_code=0, headers=None, body=b""):
+	def __init__(self, status_code=0, headers=None, body=b"", payload=None):
 		self.status_code = status_code
 		self.headers = dict(headers or {})
 		if isinstance(body, (bytes, bytearray)):
 			self.body = bytes(body)
 		else:
 			self.body = str(body).encode("utf-8")
+		if payload is None:
+			self.payload = self.body
+		elif isinstance(payload, (bytes, bytearray)):
+			self.payload = bytes(payload)
+		else:
+			self.payload = str(payload).encode("utf-8")
 
 	def __repr__(self) -> str:
 		return f"<DepositResponse status_code={self.status_code!r} size={len(self.body)}>"
@@ -617,6 +634,40 @@ def deposit_transport():
 	"""The adapter currently installed, or ``None`` when none is configured."""
 
 	return _TRANSPORT
+
+
+def transport_for(doc):
+	"""The adapter to use for ``doc``, chosen from its stored establishment.
+
+	A batch may mix establishments, so the installed adapter is never taken as
+	is and applied to every flow: it is asked for the adapter of the
+	declaration's *stored* ``etablissement``. Two shapes are accepted, and
+	neither can borrow another account:
+
+	* a resolver (``for_etablissement``) — the registry of
+	  :mod:`~hrms.hr.doctype.dpae.transport`, which answers the adapter
+	  registered for that establishment and ``None`` for any other;
+	* a single adapter bound to one establishment (``etablissement``), which
+	  answers itself for that one and ``None`` for every other, so a
+	  mono-establishment install can never send one establishment's flow with
+	  another's account.
+
+	``None`` means no adapter for this declaration: nothing is built and
+	nothing is sent.
+	"""
+
+	installed = deposit_transport()
+	if installed is None:
+		return None
+	resolver = getattr(installed, "for_etablissement", None)
+	if callable(resolver):
+		return resolver(getattr(doc, "etablissement", None))
+	bound = getattr(installed, "etablissement", None)
+	if isinstance(bound, str) and bound.strip():
+		declared = getattr(doc, "etablissement", None)
+		declared = declared.strip() if isinstance(declared, str) else ""
+		return installed if bound.strip() == declared else None
+	return installed
 
 
 def set_deposit_validator(validator) -> None:
@@ -956,9 +1007,20 @@ def _deposit_one(name: str) -> dict:
 				motif("content_changed"),
 			)
 
-		transport = deposit_transport()
+		# The adapter is the one of *this* declaration's establishment: a batch
+		# may mix establishments, so a process-wide adapter is never applied to
+		# a flow that is not its own. No adapter for this establishment means no
+		# flow is built and nothing is sent.
+		transport = transport_for(doc)
 		if transport is None:
-			return _result(name, status, OUTCOME_TRANSPORT_REQUIRED, motif("transport_required"))
+			if deposit_transport() is None:
+				return _result(name, status, OUTCOME_TRANSPORT_REQUIRED, motif("transport_required"))
+			return _result(
+				name,
+				status,
+				OUTCOME_TRANSPORT_REQUIRED,
+				motif("etablissement_transport_required", etablissement=doc.etablissement or ""),
+			)
 
 		# An adapter on its own is not a proof: without a validator for the
 		# confirmed response contract, no flow is even built.

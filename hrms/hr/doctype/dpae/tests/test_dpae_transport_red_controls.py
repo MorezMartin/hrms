@@ -32,6 +32,7 @@ temporary directory.
 
 from __future__ import annotations
 
+import gzip
 import os
 import shutil
 import subprocess
@@ -59,6 +60,8 @@ BASE_COMMIT = "4df79a69827171d21f489fedacca70a7e8bf62e3"
 TRANSPORT_MODULE = "hrms/hr/doctype/dpae/transport.py"
 BULK_MODULE = "hrms/hr/doctype/dpae/bulk.py"
 CONTROLLER_MODULE = "hrms/hr/doctype/dpae/dpae.py"
+CLIENT_MODULE = "hrms/hr/dpae/client.py"
+ERRORS_MODULE = "hrms/hr/dpae/errors.py"
 TRANSPORT_SUITE = "hrms/hr/doctype/dpae/tests/test_dpae_transport.py"
 
 #: The sandbox of the replayed suite: inside the repository, which the contract
@@ -114,7 +117,10 @@ class BaseSource:
 	@classmethod
 	def files(cls):
 		if cls._files is None:
-			cls._files = {path: git_show(path) for path in (BULK_MODULE, CONTROLLER_MODULE)}
+			cls._files = {
+				path: git_show(path)
+				for path in (BULK_MODULE, CONTROLLER_MODULE, CLIENT_MODULE, ERRORS_MODULE)
+			}
 		return cls._files
 
 	@classmethod
@@ -157,6 +163,43 @@ class BaseAbsenceTest(unittest.TestCase):
 		base = BaseSource.source(BULK_MODULE)
 		self.assertIn("set_deposit_transport", base)
 		self.assertIsNone(BULK.deposit_transport())
+
+	def test_the_base_batch_resolves_no_adapter_per_establishment(self):
+		"""The defect the amended contract names: one global adapter for all rows."""
+
+		base = BaseSource.source(BULK_MODULE)
+		for absent in ("transport_for", "for_etablissement", "etablissement_transport_required"):
+			with self.subTest(absent=absent):
+				self.assertNotIn(absent, base)
+		# The registered adapter is taken as is by the sending path there.
+		self.assertIn("transport = deposit_transport()", base)
+
+		current = source_of(BULK_MODULE)
+		for present in ("def transport_for", "for_etablissement"):
+			with self.subTest(present=present):
+				self.assertIn(present, current)
+
+	def test_the_base_error_carries_no_headers_and_no_payload(self):
+		"""A non-2xx answer loses its headers, and the deposit hands back raw bytes."""
+
+		base_errors = BaseSource.source(ERRORS_MODULE)
+		self.assertNotIn("headers", base_errors)
+		base_client = BaseSource.source(CLIENT_MODULE)
+		self.assertNotIn("error_headers", base_client)
+		self.assertIn("DpaeHttpError(exc.code, error_body, url)", base_client)
+		base_bulk = BaseSource.source(BULK_MODULE)
+		self.assertNotIn("self.payload", base_bulk)
+		self.assertNotIn("payload=answer.payload", base_bulk)
+
+		current_errors = source_of(ERRORS_MODULE)
+		for present in ("self.headers", "def payload"):
+			with self.subTest(present=present):
+				self.assertIn(present, current_errors)
+		current_client = source_of(CLIENT_MODULE)
+		self.assertIn("error_headers", current_client)
+		self.assertIn("error_content", current_client)
+		current_bulk = source_of(BULK_MODULE)
+		self.assertIn("payload", current_bulk)
 
 
 class BaseBehaviourTest(unittest.TestCase):
@@ -295,6 +338,148 @@ class RedRunTest(unittest.TestCase):
 		self.assertNotEqual(run.returncode, 0, "the transport suite passes on the base commit:\n" + output[-1500:])
 		# The failure is the missing adapter, not a broken sandbox.
 		self.assertIn("the transport module is missing", output, output[-1500:])
+
+
+class PreviousDeliveryValidator:
+	"""The loopback contract, read from whatever body field the answer carries.
+
+	The rejected delivery's ``DepositResponse`` has no ``payload``: this
+	validator falls back to ``body`` so the old code can run to its end, which
+	is where its two defects are measured. It answers the old module's own
+	``DepositVerdict``, because that module checks the class identity.
+	"""
+
+	def __init__(self, bulk):
+		self.bulk = bulk
+		self.seen = []
+
+	def __call__(self, response, doc):
+		self.seen.append(response)
+		if response.status_code != 200:
+			return self.bulk.DepositVerdict(accepted=False)
+		body = getattr(response, "payload", None) or getattr(response, "body", b"")
+		if f'reference="{transport_suite.REFERENCE}"'.encode() not in body:
+			return self.bulk.DepositVerdict(accepted=False)
+		return self.bulk.DepositVerdict(accepted=True, reference=transport_suite.REFERENCE)
+
+
+class PreviousDeliveryRedTest(unittest.TestCase):
+	"""The rejected delivery, replayed: a mixed batch crossed the accounts.
+
+	``ec0e425`` — the commit the amended contract rejects — is read from the same
+	local object store, loaded under the same ``frappe`` double and given the
+	same two loopback servers as the delivered suite. It resolves the adapter
+	once, for the whole batch, so establishment B's flow leaves on
+	establishment A's account and A's endpoint: two deposits on A, none on B.
+	The delivered package answers one deposit per server (see
+	:class:`~test_dpae_transport.EtablissementRoutingTest`); that difference is
+	what the fix is.
+
+	A history without that commit skips the control instead of pretending.
+	"""
+
+	DELIVERY = "ec0e425a275188f8a4417a786c630f113468147c"
+
+	def setUp(self):
+		harness.reset()
+		self.store = STORE
+		self.servers = []
+		self.old = self.load_previous()
+
+	def tearDown(self):
+		for server in self.servers:
+			server.stop()
+		BULK.clear_deposit_transport()
+		BULK.clear_deposit_validator()
+		TRANSPORT.deactivate()
+		harness.reset()
+
+	def source(self, path):
+		result = git_show(path, self.DELIVERY)
+		if result.returncode != 0:
+			raise unittest.SkipTest(f"cannot read {path} at {self.DELIVERY}: {result.stderr.strip()}")
+		return result.stdout
+
+	def load_previous(self):
+		"""Both modules of the rejected delivery, executed like the current ones."""
+
+		import importlib.util
+
+		bulk = types.ModuleType("dpae_bulk_previous_delivery")
+		bulk.__file__ = os.path.join(REPO_ROOT, BULK_MODULE)
+		exec(compile(self.source(BULK_MODULE), bulk.__file__, "exec"), bulk.__dict__)
+
+		previous = sys.modules.get("hrms.hr.doctype.dpae.bulk")
+		sys.modules["hrms.hr.doctype.dpae.bulk"] = bulk
+		self.addCleanup(sys.modules.__setitem__, "hrms.hr.doctype.dpae.bulk", previous)
+
+		transport = types.ModuleType("dpae_transport_previous_delivery")
+		transport.__file__ = os.path.join(REPO_ROOT, TRANSPORT_MODULE)
+		exec(compile(self.source(TRANSPORT_MODULE), transport.__file__, "exec"), transport.__dict__)
+		return types.SimpleNamespace(bulk=bulk, transport=transport)
+
+	def start(self, *, token):
+		server = transport_suite.Loopback(token=token)
+		self.servers.append(server)
+		return server
+
+	def loader(self, server):
+		def load(etablissement):
+			config = STORE.controller.load_config_from_etablissement(etablissement)
+			config.auth_url = server.base + transport_suite.AUTH_PATH
+			config.deposit_url = server.base
+			config.timeout = transport_suite.TIMEOUT
+			return config
+
+		return load
+
+	def declaration(self, establishment, detail):
+		doc = STORE.controller.create_from_timesheet_detail(detail)
+		for key, value in harness.COMPLETE_DECLARATION.items():
+			setattr(doc, key, value)
+		doc.etablissement = establishment.name
+		doc.siret = establishment.siret
+		doc.status = "Validé"
+		doc.save()
+		return doc
+
+	def other_etablissement(self):
+		return harness.insert_etablissement(
+			self.store, siret="99988877766655", motdepasse="autre-mot-de-passe-fictif", nom="FICTIF-B"
+		)
+
+	def test_the_rejected_delivery_sent_one_establishment_with_another_account(self):
+		other = self.other_etablissement()
+		server_a = self.start(token="JETON-FICTIF-A")
+		server_b = self.start(token="JETON-FICTIF-B")
+		self.old.transport.activate(harness.ETABLISSEMENT, config_loader=self.loader(server_a))
+		validator = PreviousDeliveryValidator(self.old.bulk)
+		self.old.bulk.set_deposit_validator(validator)
+
+		doc_a = self.declaration(self.store.get_doc(harness.ETABLISSEMENT_DOCTYPE, harness.ETABLISSEMENT), harness.DETAIL)
+		doc_b = self.declaration(other, harness.OTHER_DETAIL)
+		results = self.old.bulk.deposit_dpae_batch([doc_a.name, doc_b.name])["results"]
+
+		# Defect 1, measured: B's flow was accepted on A's account.
+		self.assertEqual([row["outcome"] for row in results], ["deposited", "deposited"])
+		self.assertEqual(len(server_a.deposits), 2)
+		self.assertEqual(server_b.requests, [])
+		self.assertEqual(
+			server_a.deposits[1]["headers"].get("authorization"),
+			f"{transport_suite.CONSTANTS.AUTH_HEADER_PREFIX} jeton=JETON-FICTIF-A",
+		)
+		self.assertEqual(
+			gzip.decompress(server_a.deposits[1]["body"]),
+			doc_b.build_test_xml().encode(transport_suite.CONSTANTS.XML_ENCODING),
+		)
+
+		# Defect 2, measured: the answer object there carries no payload, so a
+		# validator is handed the raw bytes whatever the encoding was, and the
+		# headers of a non-2xx answer were dropped by the transport itself.
+		self.assertEqual(len(validator.seen), 2)
+		self.assertFalse(hasattr(validator.seen[0], "payload"))
+		self.assertTrue(hasattr(validator.seen[0], "body"))
+		self.assertNotIn("payload", self.old.transport.DepositResponse.__slots__)
 
 
 if __name__ == "__main__":

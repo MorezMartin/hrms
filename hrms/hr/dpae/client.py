@@ -26,6 +26,11 @@ in memory. A compressed stream cut before its final block
 (``decompressor.eof`` false) is refused too, so a partial document never reaches
 the caller.
 
+A non-2xx answer is kept whole: :class:`~hrms.hr.dpae.errors.DpaeHttpError`
+carries the status, the headers, the raw body and the inflated payload, so a
+response validator reads a refusal exactly as it reads an acceptance instead of
+being handed a bare status.
+
 Nothing is sent at import or at construction time: the network is only reached
 when an explicit call is made. The password and the token are never logged, never
 returned and never included in a ``repr``: log lines only carry the operation,
@@ -275,11 +280,23 @@ class DpaeClient:
 				status = response.status
 		except urllib.error.HTTPError as exc:
 			try:
+				error_headers = {
+					str(key).lower(): value
+					for key, value in (exc.headers.items() if exc.headers else ())
+				}
 				error_body = self._read_bounded(exc, limit, "error body") if exc.fp else b""
 			finally:
 				exc.close()
 			self._log(f"{event}-http-error", url, exc.code, len(error_body))
-			raise DpaeHttpError(exc.code, error_body, url) from None
+			# A non-2xx answer is inflated like any other, under the same bound:
+			# the headers say how to read it, and a validator must receive the
+			# document, not its compressed form. An error body announced as gzip
+			# that does not decode raises ``DpaeResponseError`` — an unreadable
+			# answer is not a refusal a caller may act on.
+			error_content = self._inflate(error_body, error_headers)
+			raise DpaeHttpError(
+				exc.code, error_body, url, headers=error_headers, content=error_content
+			) from None
 		except urllib.error.URLError as exc:
 			self._log(f"{event}-transport-error", url, "-", 0)
 			raise DpaeTransportError(f"transport failure for {url}: {exc.reason}") from None

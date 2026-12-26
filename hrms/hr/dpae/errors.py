@@ -84,11 +84,31 @@ class DpaeResponseError(DpaeError):
 
 
 class DpaeHttpError(DpaeError):
-	"""Raised on a non-2xx answer, keeping the status and the raw body."""
+	"""Raised on a non-2xx answer, keeping the whole answer.
 
-	def __init__(self, status: int, body: bytes, url: str = ""):
+	``status``, ``headers``, ``body`` (the bytes on the wire) and ``content``
+	(the same body once a ``Content-Encoding: gzip`` was inflated, ``None`` when
+	the answer was not compressed) are what the exchange produced. An error
+	answer is an answer: its headers say how to read it, and a response validator
+	must receive them, otherwise a refusal and a success cannot be read alike.
+	``payload`` is the body to read — inflated when the answer was gzip, raw
+	otherwise — so a caller never has to decompress by hand.
+	"""
+
+	def __init__(self, status: int, body: bytes, url: str = "", headers=None, content=None):
 		self.status = status
 		self.body = body
 		self.url = url
-		snippet = body[:200].decode("utf-8", "replace") if body else ""
+		self.headers = dict(headers or {})
+		self.content = content
+		snippet = self.payload[:200].decode("utf-8", "replace") if self.payload else ""
 		super().__init__(f"HTTP {status} from {url or 'endpoint'}: {snippet}")
+
+	@property
+	def payload(self) -> bytes:
+		"""Body to read: inflated content when the answer was gzip, else raw."""
+
+		return self.body if self.content is None else self.content
+
+	def header(self, name: str, default: str | None = None) -> str | None:
+		return self.headers.get(name.lower(), default)

@@ -123,14 +123,33 @@ class Loopback:
 	One handler, two routes: the authentication path answers the fictive token,
 	the deposit path answers ``deposit_status`` with ``deposit_body`` after
 	``delay`` seconds (a timeout is a service that does not answer in time).
+	``token`` is the token *this* server issues, so two servers are two
+	accounts; ``gzip_body`` answers the deposit compressed, with the
+	``Content-Encoding`` that announces it; ``deposit_headers`` adds headers to
+	that answer, because a refusal must be as readable as an acceptance.
 	Every request is kept as ``{"method", "path", "headers", "body"}`` so the
 	suite asserts on the bytes the real client sent, not on the client's source.
 	"""
 
-	def __init__(self, *, deposit_status=200, deposit_body=ACCEPTED_BODY, delay=0.0):
+	def __init__(
+		self,
+		*,
+		deposit_status=200,
+		deposit_body=ACCEPTED_BODY,
+		delay=0.0,
+		token=TOKEN,
+		gzip_body=False,
+		deposit_headers=None,
+	):
 		self.deposit_status = deposit_status
 		self.deposit_body = deposit_body
 		self.delay = delay
+		self.token = token
+		self.auth_body = (
+			f"<identifiants><jeton>{token}</jeton></identifiants>".encode(CONSTANTS.XML_ENCODING)
+		)
+		self.gzip_body = gzip_body
+		self.deposit_headers = dict(deposit_headers or {})
 		self.requests = []
 		self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
 		self._server.daemon_threads = True
@@ -153,10 +172,14 @@ class Loopback:
 		self.requests.append(entry)
 		return entry
 
-	def _answer(self, handler, status, body):
+	def _answer(self, handler, status, body, *, encoding=None, extra_headers=None):
 		try:
 			handler.send_response(status)
 			handler.send_header("Content-Type", "application/xml")
+			if encoding:
+				handler.send_header("Content-Encoding", encoding)
+			for key, value in (extra_headers or {}).items():
+				handler.send_header(key, value)
 			handler.send_header("Content-Length", str(len(body)))
 			handler.end_headers()
 			if body:
@@ -182,11 +205,22 @@ class Loopback:
 				body = self.rfile.read(length) if length else b""
 				entry = loopback._record(self, body)
 				if entry["path"] == AUTH_PATH:
-					loopback._answer(self, 200, AUTH_BODY)
+					loopback._answer(self, 200, loopback.auth_body)
 				elif entry["path"] == DEPOSIT_PATH:
 					if loopback.delay:
 						time.sleep(loopback.delay)
-					loopback._answer(self, loopback.deposit_status, loopback.deposit_body)
+					body = loopback.deposit_body
+					encoding = None
+					if loopback.gzip_body:
+						body = gzip.compress(loopback.deposit_body, mtime=0)
+						encoding = "gzip"
+					loopback._answer(
+						self,
+						loopback.deposit_status,
+						body,
+						encoding=encoding,
+						extra_headers=loopback.deposit_headers,
+					)
 				else:
 					loopback._answer(self, 404, b"chemin inconnu")
 
@@ -215,7 +249,9 @@ class LoopbackValidator:
 	the URSSAF acknowledgement schema — the contract forbids inventing one, and
 	the production validator therefore stays absent from the delivered modules.
 	It answers a :class:`~hrms.hr.doctype.dpae.bulk.DepositVerdict` and never
-	writes anything itself.
+	writes anything itself. Like a real one it reads ``response.payload`` — the
+	decompressed document — never ``response.body``, which may be a compressed
+	stream, and it only ever reads the headers to say what arrived.
 	"""
 
 	def __init__(self):
@@ -225,7 +261,7 @@ class LoopbackValidator:
 		self.seen.append((response, doc))
 		if response.status_code != 200:
 			return BULK.DepositVerdict(accepted=False)
-		if f'reference="{REFERENCE}"'.encode() not in response.body:
+		if f'reference="{REFERENCE}"'.encode() not in response.payload:
 			return BULK.DepositVerdict(accepted=False)
 		return BULK.DepositVerdict(accepted=True, reference=REFERENCE)
 
@@ -290,6 +326,30 @@ class TransportTestCase(unittest.TestCase):
 		doc = self.controller.create_from_timesheet_detail(detail)
 		for key, value in harness.COMPLETE_DECLARATION.items():
 			setattr(doc, key, value)
+		doc.status = "Validé"
+		doc.save()
+		return doc
+
+	def other_etablissement(self, *, siret="99988877766655", password="autre-mot-de-passe-fictif"):
+		"""A second active establishment of the same company, with its own account.
+
+		Its SIRET and its password differ from the fixture's, so a flow that
+		reached the wrong account would be visible in the request itself, not
+		only in the routing table.
+		"""
+
+		return harness.insert_etablissement(
+			self.store, siret=siret, motdepasse=password, nom="FICTIF-B"
+		)
+
+	def valid_for(self, establishment, detail=harness.DETAIL):
+		"""A complete declaration of ``establishment``, carrying its employer block."""
+
+		doc = self.controller.create_from_timesheet_detail(detail)
+		for key, value in harness.COMPLETE_DECLARATION.items():
+			setattr(doc, key, value)
+		doc.etablissement = establishment.name
+		doc.siret = establishment.siret
 		doc.status = "Validé"
 		doc.save()
 		return doc
@@ -564,6 +624,210 @@ class RefusedTest(TransportTestCase):
 		self.assertEqual(self.declaration_status(doc.name), "Validé")
 		self.assertEqual(self.line()["status"], "Draft")
 		self.assertEqual(self.store.tables["Timesheet"][harness.TIMESHEET]["status"], "Draft")
+
+
+class CompressedAnswerTest(TransportTestCase):
+	"""A gzip answer is handed back whole: status, headers, raw body and payload.
+
+	The contract asks for both directions: a success and a non-2xx answer must
+	reach the validator with their headers and their *decompressed* document.
+	The client is the real one; only the local server compresses.
+	"""
+
+	def test_a_gzip_success_keeps_the_wire_bytes_and_the_document(self):
+		doc = self.valid()
+		_, transport = self.arm(gzip_body=True)
+		answer = transport.deposit(doc.build_test_xml())
+
+		self.assertEqual(answer.status_code, 200)
+		self.assertEqual(answer.headers.get("content-encoding"), "gzip")
+		# The body is what the socket answered; the payload is the document.
+		self.assertNotEqual(answer.body, ACCEPTED_BODY)
+		self.assertEqual(gzip.decompress(answer.body), ACCEPTED_BODY)
+		self.assertEqual(answer.payload, ACCEPTED_BODY)
+
+	def test_a_gzip_success_declares_the_hire(self):
+		doc = self.valid()
+		server, _ = self.arm(gzip_body=True)
+		result = self.deposit(doc.name)
+
+		self.assertEqual(result["outcome"], "deposited")
+		self.assertEqual(self.state(), "Confirmed")
+		self.assertEqual(len(server.deposits), 1)
+		# The validator read the decompressed document, not the compressed one.
+		received, _ = self.validator.seen[0]
+		self.assertEqual(received.payload, ACCEPTED_BODY)
+		self.assertEqual(received.headers.get("content-encoding"), "gzip")
+
+	def test_a_gzip_refusal_keeps_its_headers_status_and_payload(self):
+		doc = self.valid()
+		_, transport = self.arm(
+			deposit_status=422,
+			deposit_body=REFUSED_BODY,
+			gzip_body=True,
+			deposit_headers={"X-Fictif-Motif": "refus"},
+		)
+		answer = transport.deposit(doc.build_test_xml())
+
+		self.assertEqual(answer.status_code, 422)
+		self.assertIsInstance(answer, self.bulk.DepositResponse)
+		# The headers of an error answer are part of the answer: without them a
+		# validator cannot even tell how to read the body.
+		self.assertEqual(answer.headers.get("content-encoding"), "gzip")
+		self.assertEqual(answer.headers.get("x-fictif-motif"), "refus")
+		self.assertNotEqual(answer.body, REFUSED_BODY)
+		self.assertEqual(gzip.decompress(answer.body), REFUSED_BODY)
+		self.assertEqual(answer.payload, REFUSED_BODY)
+
+	def test_a_gzip_refusal_reaches_the_validator_complete(self):
+		doc = self.valid()
+		server, _ = self.arm(
+			deposit_status=422,
+			deposit_body=REFUSED_BODY,
+			gzip_body=True,
+			deposit_headers={"X-Fictif-Motif": "refus"},
+		)
+		result = self.deposit(doc.name)
+
+		self.assertEqual(result["outcome"], "refused")
+		self.assertEqual(self.state(), "Rejected")
+		self.assertEqual(len(server.deposits), 1)
+		received, _ = self.validator.seen[0]
+		self.assertEqual(received.status_code, 422)
+		self.assertEqual(received.headers.get("x-fictif-motif"), "refus")
+		self.assertEqual(received.payload, REFUSED_BODY)
+
+	def test_a_plain_answer_carries_its_payload_as_its_body(self):
+		doc = self.valid()
+		_, transport = self.arm()
+		answer = transport.deposit(doc.build_test_xml())
+
+		self.assertNotIn("content-encoding", answer.headers)
+		self.assertEqual(answer.body, ACCEPTED_BODY)
+		self.assertEqual(answer.payload, ACCEPTED_BODY)
+		self.assertGreaterEqual(len(answer.headers), 1)
+
+
+class EtablissementRoutingTest(TransportTestCase):
+	"""A batch mixing establishments sends each flow with its own account.
+
+	Two active establishments of the same company, two local servers, two
+	tokens: every request is read back from the server that received it, so a
+	borrowed account or endpoint would be visible in the bytes.
+	"""
+
+	def registry(self, loaders):
+		registry = TRANSPORT.activate_registry(list(loaders), config_loader=loaders)
+		self.bulk.set_deposit_validator(self.validator)
+		return registry
+
+	def test_each_establishment_uses_its_own_account_and_endpoint(self):
+		other = self.other_etablissement()
+		server_a = self.start(token="JETON-FICTIF-A")
+		server_b = self.start(token="JETON-FICTIF-B")
+		registry = self.registry(
+			{
+				harness.ETABLISSEMENT: self.loader(server_a),
+				other.name: self.loader(server_b),
+			}
+		)
+		self.assertEqual(set(registry.etablissements), {harness.ETABLISSEMENT, other.name})
+
+		doc_a = self.valid_for(
+			self.store.get_doc(harness.ETABLISSEMENT_DOCTYPE, harness.ETABLISSEMENT), harness.DETAIL
+		)
+		doc_b = self.valid_for(other, harness.OTHER_DETAIL)
+		results = self.bulk.deposit_dpae_batch([doc_a.name, doc_b.name])["results"]
+
+		self.assertEqual([row["outcome"] for row in results], ["deposited", "deposited"])
+		# One authentication then one deposit on each server, and nothing else.
+		self.assertEqual([entry["path"] for entry in server_a.requests], [AUTH_PATH, DEPOSIT_PATH])
+		self.assertEqual([entry["path"] for entry in server_b.requests], [AUTH_PATH, DEPOSIT_PATH])
+
+		# Each server authenticated with its own establishment's SIRET and
+		# password, and answered the deposit with the token *it* issued.
+		self.assertIn(b"<siret>12345678901234</siret>", server_a.auths[0]["body"])
+		self.assertIn(harness.FICTIVE_PASSWORD.encode(), server_a.auths[0]["body"])
+		self.assertIn(f"<siret>{other.siret}</siret>".encode(), server_b.auths[0]["body"])
+		self.assertIn(b"autre-mot-de-passe-fictif", server_b.auths[0]["body"])
+		self.assertEqual(
+			server_a.deposits[0]["headers"].get("authorization"),
+			f"{CONSTANTS.AUTH_HEADER_PREFIX} jeton=JETON-FICTIF-A",
+		)
+		self.assertEqual(
+			server_b.deposits[0]["headers"].get("authorization"),
+			f"{CONSTANTS.AUTH_HEADER_PREFIX} jeton=JETON-FICTIF-B",
+		)
+
+		# No account, no endpoint, no token crossed over.
+		self.assertNotIn(f"<siret>{other.siret}</siret>".encode(), server_a.auths[0]["body"])
+		self.assertNotIn(b"autre-mot-de-passe-fictif", server_a.auths[0]["body"])
+		self.assertNotIn(b"JETON-FICTIF-B", str(server_a.deposits[0]["headers"]).encode())
+		self.assertNotIn(b"<siret>12345678901234</siret>", server_b.auths[0]["body"])
+		self.assertNotIn(harness.FICTIVE_PASSWORD.encode(), server_b.auths[0]["body"])
+		self.assertNotIn(b"JETON-FICTIF-A", str(server_b.deposits[0]["headers"]).encode())
+
+		# The flows are the right ones: each server received the document of its
+		# own declaration.
+		self.assertEqual(gzip.decompress(server_a.deposits[0]["body"]), doc_a.build_test_xml().encode(CONSTANTS.XML_ENCODING))
+		self.assertEqual(gzip.decompress(server_b.deposits[0]["body"]), doc_b.build_test_xml().encode(CONSTANTS.XML_ENCODING))
+
+	def test_an_establishment_without_an_account_sends_nothing(self):
+		other = self.other_etablissement()
+		server = self.start()
+		self.registry({harness.ETABLISSEMENT: self.loader(server)})
+		doc_b = self.valid_for(other, harness.OTHER_DETAIL)
+
+		result = self.deposit(doc_b.name)
+
+		self.assertEqual(result["outcome"], "transport_required")
+		self.assertIn(other.name, result["reason"])
+		self.assertEqual(server.requests, [])
+		self.assertEqual(self.rows(), {})
+		self.assertEqual(self.validator.seen, [])
+		self.assertEqual(self.declaration_status(doc_b.name), "Validé")
+
+	def test_a_mono_establishment_adapter_refuses_another_establishment(self):
+		other = self.other_etablissement()
+		server = self.start()
+		transport = TRANSPORT.activate(harness.ETABLISSEMENT, config_loader=self.loader(server))
+		self.bulk.set_deposit_validator(self.validator)
+		doc_b = self.valid_for(other, harness.OTHER_DETAIL)
+
+		# The adapter knows exactly one account and says so.
+		self.assertIs(transport.for_etablissement(harness.ETABLISSEMENT), transport)
+		self.assertIsNone(transport.for_etablissement(other.name))
+		self.assertIsNone(transport.for_etablissement(None))
+
+		result = self.deposit(doc_b.name)
+		self.assertEqual(result["outcome"], "transport_required")
+		self.assertIn(other.name, result["reason"])
+		self.assertEqual(server.requests, [])
+		self.assertEqual(self.rows(), {})
+		self.assertEqual(self.declaration_status(doc_b.name), "Validé")
+
+	def test_the_registry_is_not_a_transport_of_its_own(self):
+		other = self.other_etablissement()
+		server = self.start()
+		registry = self.registry({harness.ETABLISSEMENT: self.loader(server)})
+
+		# No ``deposit`` and no ``config``: nothing can send through it as if it
+		# were one establishment's adapter, and it can never fall back to an
+		# account that is not the declaration's.
+		for forbidden in ("deposit", "config"):
+			with self.subTest(forbidden=forbidden):
+				self.assertFalse(hasattr(registry, forbidden))
+		self.assertIsNone(registry.for_etablissement(other.name))
+		self.assertIs(registry.for_etablissement(harness.ETABLISSEMENT), self.bulk.deposit_transport().for_etablissement(harness.ETABLISSEMENT))
+
+	def test_an_establishment_is_registered_once(self):
+		registry = TRANSPORT.UrssafDepositRegistry()
+		registry.add(harness.ETABLISSEMENT)
+		with self.assertRaises(Exception):
+			registry.add(harness.ETABLISSEMENT)
+		with self.assertRaises(Exception):
+			TRANSPORT.activate_registry(harness.ETABLISSEMENT)
+		self.assertEqual(len(registry), 1)
 
 
 class LostAnswerTest(TransportTestCase):

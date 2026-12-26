@@ -38,6 +38,23 @@ the configuration comes from
 ``doc.get_password``. The token stays in the client, in memory, and is cleared
 in a ``finally`` on every path — a failed deposit, a refused answer, a timeout.
 
+A deposit selection may mix establishments, and each flow goes out on its
+**own** establishment's account: :class:`UrssafDepositRegistry` holds one
+adapter per establishment, :func:`~hrms.hr.doctype.dpae.bulk.transport_for`
+resolves it from the declaration's stored ``etablissement``, and an
+establishment without an account here is refused before any flow is built —
+nothing is ever sent with another row's credentials or endpoint.
+:func:`activate` still installs a single establishment's adapter, and that
+mono-establishment adapter answers only for its own name
+(:meth:`UrssafDepositTransport.for_etablissement`), so the same refusal covers
+it.
+
+The answer is the whole HTTP exchange, whatever its status: the status, the
+headers, the raw body and the inflated payload (:class:`DepositResponse`). A
+non-2xx answer is therefore as readable as a 2xx one — a validator receives the
+headers that say how to read the document, and the document itself, not a
+compressed stream.
+
 The three failures are kept apart, because they do not mean the same thing to
 the attempt record:
 
@@ -47,10 +64,10 @@ the attempt record:
   submitted, so the attempt may be re-armed instead of staying unknown. The
   deposit is a separate request from the authentication, which is what makes
   that claim provable;
-* a non-2xx answer from the deposit service is a **raw** answer: its status and
-  its body are returned as they arrived, and the validator decides what they
-  mean. A definitive refusal is therefore recorded as such instead of leaving an
-  attempt unknown forever;
+* a non-2xx answer from the deposit service is a **raw** answer: its status, its
+  headers, its body and its inflated payload are returned as they arrived, and
+  the validator decides what they mean. A definitive refusal is therefore
+  recorded as such instead of leaving an attempt unknown forever;
 * anything else — a timeout, a cut connection, a decompression failure — is
   raised untouched. The flow may have been written, so the attempt stays
   ``SentUnknown`` and :mod:`~hrms.hr.doctype.dpae.bulk` answers
@@ -58,6 +75,8 @@ the attempt record:
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
 
 import frappe
 
@@ -134,6 +153,18 @@ class UrssafDepositTransport:
 		# of its own ``repr``, and this object never holds one.
 		return f"<UrssafDepositTransport etablissement={self.etablissement} mode=test>"
 
+	def for_etablissement(self, etablissement):
+		"""This account for its own establishment, and ``None`` for any other.
+
+		The batch resolves the adapter of each declaration through this call, so
+		a mono-establishment install cannot send a flow whose establishment
+		differs: it answers ``None``, the declaration is refused before any
+		byte is built, and the other establishment's account is never borrowed.
+		"""
+
+		name = etablissement.strip() if isinstance(etablissement, str) else ""
+		return self if name and name == self.etablissement else None
+
 	def config(self) -> DpaeConfig:
 		"""The establishment's configuration, proven not to allow a real deposit.
 
@@ -189,12 +220,19 @@ class UrssafDepositTransport:
 		try:
 			answer = client.deposit(raw)
 		except DpaeHttpError as exc:
-			# A non-2xx answer is an answer, not a transport failure: its status
-			# and its body are handed back as they arrived, and the validator —
-			# a separate server-side piece — decides what they mean. The client
+			# A non-2xx answer is an answer, not a transport failure: its status,
+			# its headers, its raw body and its inflated payload are handed back
+			# as they arrived, and the validator — a separate server-side piece —
+			# decides what they mean. The headers are what says how to read the
+			# body, so dropping them would leave a refusal unreadable. The client
 			# refuses to follow a redirection, so a 3xx arrives here too instead
 			# of being replayed elsewhere.
-			return DepositResponse(status_code=exc.status, headers={}, body=exc.body)
+			return DepositResponse(
+				status_code=exc.status,
+				headers=exc.headers,
+				body=exc.body,
+				payload=exc.payload,
+			)
 		finally:
 			# The token lives for one exchange, in memory, and never outlives it.
 			client.clear_token()
@@ -203,7 +241,62 @@ class UrssafDepositTransport:
 			status_code=answer.status,
 			headers=answer.headers,
 			body=answer.body,
+			# ``answer.payload`` is the document, inflated when the answer was
+			# gzip: a validator parses XML, never a compressed stream.
+			payload=answer.payload,
 		)
+
+
+class UrssafDepositRegistry:
+	"""One URSSAF account per establishment, resolved by the declaration's own.
+
+	A deposit selection may mix establishments, so the installable object is a
+	registry rather than one account: the batch asks it for the adapter of each
+	declaration's *stored* ``etablissement`` (:func:`~hrms.hr.doctype.dpae.bulk.transport_for`)
+	and gets ``None`` when that establishment has no account here. Nothing is
+	ever borrowed from another row: an establishment is registered once and its
+	adapter answers for that name only.
+
+	It is not a transport itself — no ``deposit``, no ``config`` — so it can
+	never be used as a fallback that sends with whichever account is at hand.
+	"""
+
+	__slots__ = ("_transports",)
+
+	def __init__(self, transports=()):
+		self._transports = {}
+		for transport in transports:
+			self.add(transport.etablissement, transport=transport)
+
+	def add(self, etablissement, *, transport=None, config_loader=None) -> UrssafDepositTransport:
+		"""Register the account of ``etablissement``; each name is registered once."""
+
+		if transport is None:
+			transport = UrssafDepositTransport(etablissement, config_loader=config_loader)
+		elif config_loader is not None:
+			raise DpaeConfigError("an existing transport already carries its configuration loader")
+		if transport.etablissement in self._transports:
+			raise DpaeConfigError(
+				f"the establishment {transport.etablissement} is already registered"
+			)
+		self._transports[transport.etablissement] = transport
+		return transport
+
+	def for_etablissement(self, etablissement):
+		"""The account of ``etablissement``, or ``None`` when it has none here."""
+
+		name = etablissement.strip() if isinstance(etablissement, str) else ""
+		return self._transports.get(name)
+
+	@property
+	def etablissements(self) -> tuple:
+		return tuple(self._transports)
+
+	def __len__(self) -> int:
+		return len(self._transports)
+
+	def __repr__(self) -> str:
+		return f"<UrssafDepositRegistry etablissements={list(self._transports)} mode=test>"
 
 
 def activate(etablissement, *, config_loader=None) -> UrssafDepositTransport:
@@ -219,6 +312,36 @@ def activate(etablissement, *, config_loader=None) -> UrssafDepositTransport:
 	transport = UrssafDepositTransport(etablissement, config_loader=config_loader)
 	set_deposit_transport(transport)
 	return transport
+
+
+def activate_registry(establishments, *, config_loader=None) -> UrssafDepositRegistry:
+	"""Install one account per establishment. Server-side code only.
+
+	The multi-establishment form of :func:`activate`: ``establishments`` is a
+	collection of ``Etablissement`` names and ``config_loader`` is either one
+	loader for all of them or a mapping name → loader, which is how a bench
+	aims each establishment at its own local server. A string is refused
+	rather than read as a collection of characters, and a repeated name is
+	refused by the registry itself.
+
+	Like :func:`activate`, the call is not whitelisted, importing the module
+	installs nothing, and the names are the caller's — never a value from a
+	request.
+	"""
+
+	if isinstance(establishments, (str, bytes)) or not establishments:
+		raise DpaeConfigError(
+			"activate_registry takes a collection of establishment names, not a single one"
+		)
+	loaders = config_loader if isinstance(config_loader, Mapping) else None
+	registry = UrssafDepositRegistry()
+	for etablissement in establishments:
+		registry.add(
+			etablissement,
+			config_loader=loaders.get(etablissement) if loaders is not None else config_loader,
+		)
+	set_deposit_transport(registry)
+	return registry
 
 
 def deactivate() -> None:
