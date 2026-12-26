@@ -289,7 +289,12 @@ class DeclarationConfirmationTest(DeclaredTransitionTestCase):
 		"""A complete declaration stored as ``Validé``, as HR's own save leaves it."""
 
 		doc = harness.complete_declaration(self.store, status="Validé", **overrides)
+		# The fixture, not the operation: this suite plays sessions without the
+		# ``write`` permission on a declaration and still needs the one they act
+		# on stored, exactly as a bench fixture inserts with ``ignore_permissions``.
+		doc.flags.ignore_permissions = True
 		doc.insert()
+		doc.flags.pop("ignore_permissions", None)
 		return doc
 
 	def stored_status(self, name):

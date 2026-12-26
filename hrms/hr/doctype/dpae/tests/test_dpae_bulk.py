@@ -16,6 +16,7 @@ the ``Sales Order HR`` period button.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import socket
@@ -262,6 +263,11 @@ def _frappe_query_path():
 	explicit = os.environ.get("DPAE_FRAPPE_QUERY")
 	candidates = [explicit] if explicit else []
 	candidates.append(os.path.join(os.path.dirname(REPO_ROOT), "frappe", "database", "query.py"))
+	# The benches this forge keeps outside the workspace, read-only: a checkout
+	# that is present must be used, otherwise the control skips while a parser
+	# sits on the same machine and the "not available" message would be a lie.
+	for pattern in ("/opt/data/work/*/apps/frappe/database/query.py", "/opt/data/work/*/frappe/database/query.py"):
+		candidates.extend(sorted(glob.glob(pattern)))
 	for candidate in candidates:
 		if candidate and os.path.isfile(candidate):
 			return candidate

@@ -87,6 +87,31 @@ renvoyer. Le seul réarmement est `FailedBeforeSend` → `Prepared`, et il exige
 une preuve locale (flux non rendable, écriture d'outbox non commitée, transport
 refusé avant connexion).
 
+## Protection en écriture
+
+Le desk **lit** une tentative et ne l'écrit jamais. La propriété est tenue par
+trois verrous indépendants, parce qu'aucun ne suffit seul :
+
+1. **Permissions.** `dpae_deposit_attempt.json` n'accorde à aucun rôle
+   `create`, `write` ni `delete` — seulement `read`/`export`/`print`/`report`.
+   Le formulaire et l'API REST refusent donc l'opération, quels que soient les
+   rôles de l'utilisateur.
+2. **Jeton privé.** `frappe.permissions.has_permission` laisse passer
+   inconditionnellement l'utilisateur `Administrator`, et
+   `Document.has_permission` court-circuite dès que `flags.ignore_permissions`
+   est posé. Le contrôleur refuse donc toute écriture qui ne porte pas
+   `attempts._ATTEMPT_WRITE` sur `flags` : une identité d'objet, jamais une
+   colonne, qu'aucune requête HTTP ne peut transporter.
+3. **Comparaison avec l'état stocké.** `get_doc_before_save()` — chargé par
+   `check_if_latest()` **avant** `validate` — sert à refuser toute transition
+   absente de `TRANSITIONS` et toute modification de `dpae`, `attempt_key` ou
+   `payload_hash`. Un `SentUnknown` ne devient donc pas `Confirmed` à la main,
+   et une tentative existante ne devient pas la ligne d'un autre contenu.
+
+`on_trash` refuse la suppression sans exception : la ligne *est* la preuve de
+l'envoi. Les champs `read_only` du JSON ne participent pas à cette protection —
+ce sont des propriétés d'affichage, elles n'atteignent jamais l'API.
+
 ## Concurrence et unicité
 
 - `attempt_key` porte `unique: 1` : deux tentatives pour le même contenu sont
@@ -95,6 +120,14 @@ refusé avant connexion).
   la forme qu'ERPNext utilise lui-même (`Bin`, ligne de plan) — puis la
   tentative est relue par clé avec
   `frappe.db.get_value(..., as_dict=True, for_update=True)`.
+- La recherche d'une tentative **non terminée** de la même déclaration
+  (`find_unfinished`) est une lecture de plusieurs lignes : elle utilise
+  `frappe.db.get_values(..., fieldname=[...], as_dict=True, for_update=True)`.
+  `frappe.db.get_all(..., for_update=True)` serait une erreur serveur :
+  `frappe.get_all` aboutit à `frappe/model/qb_query.py::DatabaseQuery.execute`,
+  dont la signature n'a pas de paramètre `for_update`. Un test compare les deux
+  signatures au source Frappe quand un arbre est présent, et le double refuse le
+  mot-clé comme le serveur.
 - Le second appel **recharge** la tentative : `Confirmed` est ignoré,
   `AcceptedPendingConfirmation` reprend la confirmation locale avec la référence
   persistée sans renvoyer le flux, `SentUnknown` répond
@@ -118,6 +151,20 @@ Deux points de rupture sont volontairement asymétriques :
   `Validé`, l'état reste `SentUnknown`, et un nouvel envoi est interdit tant que
   la réconciliation n'a pas eu lieu.
 
+La confirmation locale, sa projection de ligne, la promotion du parent et le
+passage à `Confirmed` forment **un seul acte** : `_deposit_one` et
+`_resume_confirmation` ouvrent tous deux le savepoint
+`DEPOSIT_CONFIRMATION_SAVEPOINT` autour de `confirm_declaration` **et** de
+`record_confirmed`, et ne le libèrent qu'à la fin. Si `record_confirmed` — ou
+l'écriture du DPAE, de sa ligne ou du parent — échoue, le rollback annule les
+quatre ensemble et l'exception remonte : il ne reste jamais un DPAE `Déclaré`
+avec une tentative encore `AcceptedPendingConfirmation`, état qu'aucune reprise
+ne pourrait réparer (le DPAE n'étant plus `Validé`, la confirmation refuserait).
+Le savepoint est ouvert **après** le commit de `AcceptedPendingConfirmation` :
+un `COMMIT` libère les savepoints de la transaction, et un savepoint ouvert
+avant lui ne restaurait plus rien — c'est cette contrainte que le double du
+harnais modélise, et que le test d'échec forcé vérifie par son effet.
+
 ## Tests et contrôles rouges
 
 `hrms/hr/doctype/dpae/tests/test_dpae_idempotence.py` fixe la clé, les six
@@ -129,6 +176,14 @@ l'absence de flux et de NIR dans la tentative et dans la réponse.
 `0f43d63b…` ne satisfait pas ces tests : aucun `attempts.py` ni DocType de
 tentative n'y existe, son `bulk.py` n'a aucune consultation de tentative, et le
 même scénario de réponse perdue y envoie **deux** flux au lieu d'un.
+
+`.../test_dpae_attempt_protection.py` sonde les trois protections de ce socle :
+édition manuelle `SentUnknown` → `Confirmed` refusée (permission, jeton et
+machine d'état, y compris avec `Administrator` et `ignore_permissions`),
+suppression refusée, changement de `dpae`/`attempt_key`/`payload_hash` refusé,
+verrou demandé à une API qui le supporte (signature comparée au source Frappe),
+et échec forcé de `record_confirmed` — y compris une écriture qui casse
+*pendant* le `save` — sans laisser de DPAE `Déclaré` ni de parent promu.
 
 ## Limites — bench et Frappe
 

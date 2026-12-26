@@ -292,12 +292,14 @@ class AttemptDocTypeTest(IdempotenceTestCase):
 	def test_an_unknown_state_is_refused(self):
 		doc = self.store.new_doc(ATTEMPT_DOCTYPE, dpae="DPAE-2026-00001", attempt_key="k", payload_hash="h")
 		doc.state = "Sent"
+		self.attempts.authorise_write(doc)
 		with self.assertRaises(harness.ValidationError):
 			doc.insert()
 
 	def test_an_unknown_error_code_is_refused(self):
 		doc = self.store.new_doc(ATTEMPT_DOCTYPE, dpae="DPAE-2026-00001", attempt_key="k", payload_hash="h")
 		doc.error_code = "quelque_chose"
+		self.attempts.authorise_write(doc)
 		with self.assertRaises(harness.ValidationError):
 			doc.insert()
 
@@ -308,6 +310,7 @@ class AttemptDocTypeTest(IdempotenceTestCase):
 					ATTEMPT_DOCTYPE, dpae="DPAE-2026-00001", attempt_key=f"k-{attribute}", payload_hash="h"
 				)
 				setattr(doc, attribute, "valeur-interdite")
+				self.attempts.authorise_write(doc)
 				with self.assertRaises(harness.ValidationError):
 					doc.insert()
 

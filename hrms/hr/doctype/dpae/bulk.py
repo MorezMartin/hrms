@@ -137,6 +137,10 @@ OUTCOME_RECONCILIATION_REQUIRED = "reconciliation_required"
 #: The service already refused this content: no automatic resend follows.
 OUTCOME_PREVIOUSLY_REJECTED = "previously_rejected"
 
+#: The savepoint around one local confirmation: the declaration save, the line
+#: projection it runs, the parent promotion and the attempt write are one act.
+DEPOSIT_CONFIRMATION_SAVEPOINT = "dpae_deposit_confirmation"
+
 
 # --- Motif whitelist ---------------------------------------------------------
 #: Every motif this module may return, by code. The browser only ever sees one
@@ -817,6 +821,46 @@ class TransportRefusedBeforeSend(Exception):
 	"""
 
 
+class _Confirmation:
+	"""The savepoint that makes a confirmation and its attempt write one act.
+
+	``confirm_declaration`` already wraps the save, the projection and the parent
+	promotion in its own savepoint. That is not enough here: the attempt write
+	``Confirmed`` happens *after* it returns, outside it, and a refusal between
+	the two would leave a ``Déclaré`` declaration beside an attempt still
+	``AcceptedPendingConfirmation`` — a state whose next resumption cannot even
+	confirm, because the declaration is no longer ``Validé``. So the deposit opens
+	this one around the whole act and releases it only at the end.
+
+	It is opened *after* the acceptance is recorded, for two reasons: the
+	``AcceptedPendingConfirmation`` row and its reference must survive a failed
+	confirmation — that is what makes a resumption possible — and
+	``frappe.db.commit()`` releases every savepoint of the transaction, so a
+	savepoint opened before that commit would have nothing left to roll back to.
+	"""
+
+	def __init__(self):
+		self.opened = False
+
+	def open(self) -> None:
+		frappe.db.savepoint(DEPOSIT_CONFIRMATION_SAVEPOINT)
+		self.opened = True
+
+	def close(self) -> None:
+		"""Release it: the confirmation reached its end, nothing is left to undo."""
+
+		if self.opened:
+			frappe.db.release_savepoint(DEPOSIT_CONFIRMATION_SAVEPOINT)
+			self.opened = False
+
+	def undo(self) -> None:
+		"""Take the declaration, its line, the parent and the attempt back together."""
+
+		if self.opened:
+			frappe.db.rollback(save_point=DEPOSIT_CONFIRMATION_SAVEPOINT)
+			self.opened = False
+
+
 def _deposit_one(name: str) -> dict:
 	"""Deposit one declaration, and answer what happened to it.
 
@@ -918,6 +962,7 @@ def _deposit_one(name: str) -> dict:
 			return _result(name, status, OUTCOME_REFUSED, motif("answer_invalid"))
 
 		accepted, refused = [], []
+		confirmation = _Confirmation()
 
 		def record_acceptance(verdict, raw):
 			# Persisted before the local confirmation, in its own transaction: an
@@ -932,6 +977,9 @@ def _deposit_one(name: str) -> dict:
 				)
 			except Exception as exc:
 				raise AcceptanceNotRecorded(str(type(exc).__name__)) from exc
+			# The acceptance is committed: the savepoint that will carry the
+			# confirmation can only be opened now, never before that commit.
+			confirmation.open()
 
 		def record_refusal(verdict, raw):
 			# Only a well-formed verdict is a refusal the service pronounced. Any
@@ -946,7 +994,13 @@ def _deposit_one(name: str) -> dict:
 			proof = validate_deposit_answer(
 				response, doc, on_accepted=record_acceptance, on_refused=record_refusal
 			)
+			if proof is not None:
+				# Inside the confirmation's own savepoint: an attempt that cannot
+				# be marked ``Confirmed`` takes the declaration, its projection
+				# and the parent promotion back with it.
+				attempts.record_confirmed(attempt)
 		except AcceptanceNotRecorded as exc:
+			confirmation.undo()
 			_annotate(attempt, attempts.ERROR_ANSWER_REFUSED)
 			_remember_failure(name, exc)
 			return _result(
@@ -956,13 +1010,18 @@ def _deposit_one(name: str) -> dict:
 				motif("answer_not_recorded"),
 			)
 		except Exception as exc:
-			# The answer was accepted, the local confirmation refused: keep the
-			# accepted attempt pending so a retry confirms without resending.
+			# The answer was accepted, the local confirmation or the attempt
+			# write refused: the savepoint puts the declaration back to
+			# ``Validé`` and keeps the accepted attempt pending, so a retry
+			# confirms without resending.
+			confirmation.undo()
 			_annotate(
 				attempt,
 				attempts.ERROR_CONFIRMATION_FAILED if accepted else attempts.ERROR_ANSWER_REFUSED,
 			)
 			raise exc
+		else:
+			confirmation.close()
 
 		if proof is None:
 			if refused:
@@ -980,7 +1039,6 @@ def _deposit_one(name: str) -> dict:
 				_annotate(attempt, attempts.ERROR_ANSWER_REFUSED)
 			return _result(name, status, OUTCOME_REFUSED, motif("answer_refused"))
 
-		attempts.record_confirmed(attempt)
 		return _result(name, doc.status, OUTCOME_DEPOSITED)
 	except Exception as exc:
 		_remember_failure(name, exc)
@@ -1031,21 +1089,33 @@ def _resume_confirmation(name, existing) -> dict:
 	"""Confirm locally from an accepted attempt, without sending anything.
 
 	The flow is *not* rebuilt and never re-sent: the stored attempt carries the
-	non-secret reference and the declaration is re-read here. A confirmation
-	that refuses keeps the attempt pending and answers ``error``; one that
-	succeeds moves it to ``Confirmed`` and answers ``confirmation_resumed``.
+	non-secret reference and the declaration is re-read here. The resumption is
+	the same act as the original confirmation, so it takes the same savepoint:
+	the declaration, its projection, the parent promotion and the attempt write
+	either all land or all come back. A confirmation that refuses keeps the
+	attempt pending and answers ``error``; one that succeeds moves it to
+	``Confirmed`` and answers ``confirmation_resumed``.
 	"""
 
+	confirmation = _Confirmation()
 	try:
 		doc = frappe.get_doc("DPAE", name)
 		proof = DepositProof(_PROOF_TOKEN, existing.get("transport_reference"))
-		confirm_deposit(doc, proof)
+		confirmation.open()
+		try:
+			confirm_deposit(doc, proof)
+			attempts.record_confirmed(
+				frappe.get_doc(attempts.ATTEMPT_DOCTYPE, existing.get("name"))
+			)
+		except Exception:
+			confirmation.undo()
+			raise
+		else:
+			confirmation.close()
 	except Exception as exc:
 		_remember_failure(name, exc)
 		return _result(name, _stored_status(name), OUTCOME_ERROR, _reason(exc))
 
-	attempt = frappe.get_doc(attempts.ATTEMPT_DOCTYPE, existing.get("name"))
-	attempts.record_confirmed(attempt)
 	return _result(name, doc.status, OUTCOME_CONFIRMATION_RESUMED, motif("confirmation_resumed"))
 
 

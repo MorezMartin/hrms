@@ -73,6 +73,38 @@ accepted: ``Confirmed`` and ``Rejected`` are terminal, and a ``SentUnknown``
 attempt never returns to ``Prepared`` because that would be a licence to resend.
 The single re-arm is ``FailedBeforeSend`` → ``Prepared``, which only a proof
 that no byte left the process can produce.
+
+## Who may write
+
+The DocType grants no ``create``, ``write`` nor ``delete`` to any role, so the
+desk and the REST API cannot produce, move or delete an attempt — a role check,
+not a form property. Two things are true on top of that and justify the private
+token below:
+
+* ``frappe.permissions.has_permission`` returns ``True`` unconditionally for the
+  built-in ``Administrator`` user (``frappe/permissions.py``), so a role-level
+  refusal alone would leave that one session able to hand-edit a state;
+* ``Document.has_permission`` short-circuits on ``flags.ignore_permissions``,
+  which is exactly what a server write sets.
+
+So this module owns a module-private object, :data:`_ATTEMPT_WRITE`, puts it on
+``doc.flags`` before every write (:func:`authorise_write`) and the DocType
+controller refuses any save or deletion that does not carry it. ``flags`` is
+never a column and an HTTP payload cannot carry an object identity, so the token
+is not reachable from a request. ``Authorise`` is the one gate: every writer in
+this module passes through it.
+
+## The locking read
+
+``find_unfinished`` asks for a lock on purpose, and it cannot use
+``frappe.db.get_all`` to do it: ``frappe.get_all`` runs through
+``frappe/model/db_query.py`` into
+``frappe/model/qb_query.py::DatabaseQuery.execute``, whose signature has no
+``for_update`` parameter (read in ``frappe@local``: ``execute`` takes
+``fields, filters, or_filters, group_by, order_by, limit, …, distinct``). The
+lock-capable API is ``frappe.db.get_values``, which takes ``for_update`` and
+passes it to ``frappe.qb.get_query(...)``. A suite pins both signatures against
+the Frappe source, so the wrong one cannot come back unnoticed.
 """
 
 from __future__ import annotations
@@ -87,6 +119,11 @@ from hrms.hr.doctype.dpae.dpae import _throw
 
 #: The DocType holding one row per attempt.
 ATTEMPT_DOCTYPE = "DPAE Deposit Attempt"
+
+#: The token a write of this module carries on ``doc.flags``. It never leaves
+#: this process: an identity, not a name, so a value read from a request or
+#: copied from the source cannot stand in for it.
+_ATTEMPT_WRITE = object()
 
 #: The exact six states of the machine, in the order the flow walks them.
 STATE_PREPARED = "Prepared"
@@ -297,17 +334,24 @@ def find_unfinished(dpae_name: str, *, for_update: bool = False, exclude_key=Non
 	``SentUnknown`` or ``AcceptedPendingConfirmation``. A different key is only
 	a new attempt *viewed from the local store*; from the service's side it is
 	the same declaration, and the reconciliation is what tells them apart.
+
+	``frappe.db.get_values`` and not ``frappe.db.get_all``: only the former
+	takes ``for_update`` and forwards it to ``frappe.qb.get_query`` — ``get_all``
+	ends in ``DatabaseQuery.execute``, which has no such parameter and would
+	raise on the server. The lock is what makes the answer mean "no other send
+	can be committed beside this read".
 	"""
 
 	if not dpae_name:
 		return None
 	rows = (
-		frappe.db.get_all(
+		frappe.db.get_values(
 			ATTEMPT_DOCTYPE,
 			filters={"dpae": dpae_name, "state": ["in", list(UNFINISHED_STATES)]},
-			fields=list(ATTEMPT_COLUMNS),
+			fieldname=list(ATTEMPT_COLUMNS),
+			as_dict=True,
 			for_update=for_update,
-			limit_page_length=0,
+			order_by="creation asc",
 		)
 		or []
 	)
@@ -323,13 +367,29 @@ def find_unfinished(dpae_name: str, *, for_update: bool = False, exclude_key=Non
 # --- Writing -----------------------------------------------------------------
 
 
+def authorise_write(attempt):
+	"""Mark ``attempt`` as a write of this module, then hand it back.
+
+	The one way to make an attempt writable. ``flags`` lives in memory for one
+	save and is never a column, and the value is an object identity, so no
+	request, no desk form and no other module can produce it: the controller
+	compares it with ``is`` and refuses everything else. ``ignore_permissions``
+	comes with it because the DocType grants no role a ``write`` — the token,
+	not a role, is what authorises the write.
+	"""
+
+	attempt.flags.attempt_write = _ATTEMPT_WRITE
+	attempt.flags.ignore_permissions = True
+	return attempt
+
+
 def _save(attempt, state, *, error_code=None, reference=None, response_status=None) -> None:
 	"""Move ``attempt`` to ``state`` after checking the transition is legal."""
 
 	if state not in STATES:
 		_throw("state", _("état de tentative inconnu : {0}").format(state))
 	current = getattr(attempt, "state", None)
-	if current and state not in TRANSITIONS.get(current, frozenset()):
+	if current and current != state and state not in TRANSITIONS.get(current, frozenset()):
 		_throw(
 			"state",
 			_("transition {0} → {1} refusée par la machine d'état").format(current, state),
@@ -343,6 +403,7 @@ def _save(attempt, state, *, error_code=None, reference=None, response_status=No
 		attempt.transport_reference = reference
 	if response_status is not None:
 		attempt.response_status = response_status
+	authorise_write(attempt)
 	attempt.save()
 
 
@@ -358,6 +419,7 @@ def open_attempt(doc):
 	attempt.attempt_key = attempt_key(doc)
 	attempt.payload_hash = payload_hash(doc)
 	attempt.state = STATE_PREPARED
+	authorise_write(attempt)
 	attempt.insert()
 	return attempt
 
@@ -419,11 +481,22 @@ def record_error(attempt, *, error_code):
 	local confirmation that failed leaves it ``AcceptedPendingConfirmation``
 	(the flow was accepted, the local write was not). Writing the code is an
 	annotation, not a transition.
+
+	The state is re-read from the database first. A transition that failed
+	*inside* ``save`` leaves the in-memory document carrying the state it tried
+	to reach; saving that document as-is would then complete the very write that
+	just failed — a ``Confirmed`` attempt beside a declaration the rollback put
+	back to ``Validé``. The annotation therefore restores the stored state
+	before it touches anything.
 	"""
 
 	if error_code not in ERROR_CODES:
 		_throw("error_code", _("code d'erreur inconnu : {0}").format(error_code))
+	stored = frappe.db.get_value(ATTEMPT_DOCTYPE, attempt.name, "state")
+	if stored:
+		attempt.state = stored
 	attempt.error_code = error_code
+	authorise_write(attempt)
 	attempt.save()
 	return attempt
 

@@ -12,8 +12,13 @@ What the double does and does not do:
 * it reads the real ``dpae.json`` and ``etablissement.json`` for the field list,
   the ``default`` values and the ``reqd`` flags, so a test cannot pass against a
   metadata the DocTypes do not declare;
-* it applies defaults, then ``validate``, then the mandatory check, then the
-  autoname — the order Frappe uses on ``insert``;
+* it applies the operation permission, then reads the stored row into
+  ``_doc_before_save``, then defaults, ``validate``, the mandatory check and the
+  autoname — the order Frappe uses, where ``check_if_latest`` loads the before-save
+  copy *before* ``validate`` runs, so a controller can compare the two. ``create``
+  is required for a new row, ``write`` for an existing one, ``delete`` for a
+  deletion and ``on_trash`` runs on the row before it goes; ``flags.ignore_permissions``
+  short-circuits the check, exactly as ``Document.has_permission`` does;
 * it stores the row, then runs the hooks Frappe runs *after* the store —
   ``after_insert`` on a new row, ``on_update`` on both an insert and an update.
   A save the double refuses reaches neither, so a projection written from
@@ -58,14 +63,20 @@ What the double does and does not do:
   duplicated even if a caller forgot to look first;
 * it models the locking reads the deposit needs. ``frappe.get_doc(doctype, name,
   for_update=True)``, ``frappe.db.get_value(..., for_update=True)`` and
-  ``get_all(..., for_update=True)`` record the row they lock in
+  ``frappe.db.get_values(..., for_update=True)`` record the row they lock in
   :attr:`Store.locks` and refuse a row another session holds
   (:class:`LockHeldError`): a single process cannot suspend a thread the way
   ``SELECT … FOR UPDATE`` waits, so the wait is modelled as a refusal — what the
   suite proves is that a caller which cannot hold the lock sends nothing at all.
+  ``frappe.db.get_all`` accepts **no** ``for_update``: ``frappe.get_all`` ends in
+  ``DatabaseQuery.execute``, whose signature has none, so the double raises the
+  server's ``TypeError`` instead of honouring a keyword the real API never sees.
   ``frappe.db.commit()`` releases the session's locks, as ending a transaction
   does, and is recorded in :attr:`Store.commits` so the order "stored before
-  sent" is readable;
+  sent" is readable. It also **drops every savepoint**, as MariaDB does on
+  ``COMMIT``: a savepoint opened before a commit is gone, and the rollback that
+  follows restores nothing — which is how a workflow that opened its savepoint
+  on the wrong side of a commit is caught, by what its rollback leaves behind;
 * it loads the attempt DocType and the socle module ``attempts.py`` beside the
   declaration, so the persisted attempt, its state machine and the deposit run
   against one ``frappe`` double and one set of tables.
@@ -401,22 +412,88 @@ class FakeDB:
 		return None
 
 	def get_all(self, doctype, filters=None, fields=None, **kwargs):
+		"""``frappe.db.get_all``: a list query that cannot lock a row.
+
+		``frappe.get_all`` ends in ``frappe/model/qb_query.py::DatabaseQuery
+		.execute``, whose signature has no ``for_update`` parameter (read in the
+		local ``frappe`` tree). A caller that passes one does not get a locking
+		read, it gets a ``TypeError`` on the server — so the double raises the
+		same error instead of honouring a keyword the real API never receives.
+		"""
+
+		if "for_update" in kwargs:
+			raise TypeError("execute() got an unexpected keyword argument 'for_update'")
+
 		#: What the controller asked for, kept so a test can prove the shape of
 		#: the query — a ``NULL`` branch really sent, not a Python fallback.
 		self.store.queries.append((doctype, filters))
 		rows = [row for row in self._rows(doctype).values() if self._matches(doctype, row, filters or {})]
-		if kwargs.get("for_update"):
-			# ``query.for_update()`` in Frappe: the rows come back locked, so a
-			# concurrent reader cannot compute against a state about to change.
-			self.store.locked_reads.append((doctype, filters))
-			for row in rows:
-				self.store.acquire_lock(doctype, row.get("name"))
 		limit = kwargs.get("limit_page_length")
 		if limit:
 			rows = rows[: int(limit)]
 		if fields and fields != ["*"]:
 			return [{key: row.get(key) for key in fields} for row in rows]
 		return rows
+
+	def get_values(
+		self,
+		doctype,
+		filters=None,
+		fieldname="name",
+		ignore=False,
+		as_dict=False,
+		debug=False,
+		order_by=None,
+		update=None,
+		cache=False,
+		for_update=False,
+		*,
+		run=True,
+		pluck=False,
+		distinct=False,
+		limit=None,
+		skip_locked=False,
+		wait=True,
+	):
+		"""``frappe.db.get_values``, signature and semantics.
+
+		This is the lock-capable list read: ``frappe.db.get_values`` takes
+		``for_update`` and forwards it to ``frappe.qb.get_query(...)``, which is
+		what a caller that needs a locking read of several rows must use — the
+		one ``get_all`` cannot provide. The parameter list mirrors the server's,
+		so a suite can compare the two signatures instead of trusting a keyword
+		the double happened to accept; ``for_update`` locks every row it returns,
+		as ``SELECT … FOR UPDATE`` locks the rows of its result.
+		"""
+
+		if isinstance(filters, str):
+			filters = {"name": filters}
+		rows = [row for row in self._rows(doctype).values() if self._matches(doctype, row, filters or {})]
+
+		if order_by:
+			rows = self._ordered(rows, order_by)
+
+		if for_update:
+			self.store.locked_reads.append((doctype, filters))
+			for row in rows:
+				self.store.acquire_lock(doctype, row.get("name"))
+
+		if limit:
+			rows = rows[: int(limit)]
+
+		columns = [fieldname] if isinstance(fieldname, str) else list(fieldname)
+		if pluck:
+			return [row.get(columns[0]) for row in rows]
+		if as_dict or (isinstance(fieldname, str) and fieldname == "*"):
+			return [_dict({key: row.get(key) for key in columns}) for row in rows]
+		return [[row.get(key) for key in columns] for row in rows]
+
+	def _ordered(self, rows, order_by):
+		"""Apply a ``"field asc"``/``"field desc"`` ordering to the rows."""
+
+		fieldname, _, direction = str(order_by).strip().partition(" ")
+		reverse = direction.strip().lower() == "desc"
+		return sorted(rows, key=lambda row: (row.get(fieldname) is None, row.get(fieldname)), reverse=reverse)
 
 	def set_value(self, doctype, name, field, value=None, **kwargs):
 		"""``frappe.db.set_value``: a direct column write, without validation."""
@@ -443,7 +520,13 @@ class FakeDB:
 		}
 
 	def rollback(self, *, save_point=None):
-		"""``frappe.db.rollback(save_point=...)``: restore the tables of that savepoint."""
+		"""``frappe.db.rollback(save_point=...)``: restore the tables of that savepoint.
+
+		A name the store no longer holds restores nothing — which is what a
+		savepoint a ``COMMIT`` already released leaves behind, and why a workflow
+		that opens one on the wrong side of a commit is caught by its *effect*:
+		the rollback runs, and the rows it was supposed to put back stay written.
+		"""
 
 		if save_point is None:
 			# A whole-transaction rollback: the double keeps no journal, so it
@@ -469,9 +552,16 @@ class FakeDB:
 		and releases every lock this session held, exactly as a server does when
 		the transaction ends. A test reads :attr:`Store.commits` to prove the
 		ordering: the row is stored *before* the transport is reached.
+
+		The commit also **drops every savepoint**, as MariaDB does: ``COMMIT``
+		releases them, so a workflow that opens one and then commits has nothing
+		left to roll back to. That is why the confirmation savepoint is opened
+		after the acceptance is recorded, and the double makes the mistake
+		visible instead of forgiving it.
 		"""
 
 		self.store.commits.append(self.store.session_id)
+		self.store.savepoints.clear()
 		self.store.release_locks()
 
 	def release_savepoint(self, save_point):
@@ -503,11 +593,76 @@ class Document:
 	def get(self, fieldname, default=None):
 		return getattr(self, fieldname, default)
 
+	def is_new(self) -> bool:
+		"""Whether the row is not stored yet, exactly as ``Document.is_new``."""
+
+		doctype = getattr(self, "doctype", None)
+		return not self.name or self.name not in _ACTIVE_STORE.tables.get(doctype, {})
+
+	def get_doc_before_save(self):
+		"""The stored row this save started from, or ``None`` for a new one.
+
+		``Document.get_doc_before_save`` returns ``self._doc_before_save``, which
+		``check_if_latest`` fills before ``run_before_save_methods`` — so a
+		``validate`` may compare the new state with the stored one, and that is
+		the only way a controller can tell a transition from a hand edit.
+		"""
+
+		return getattr(self, "_doc_before_save", None)
+
+	def load_doc_before_save(self, *, raise_exception: bool = False):
+		"""Fill ``_doc_before_save`` with the stored row, as Frappe does.
+
+		Frappe reads it with ``frappe.get_doc(..., for_update=True)``. The double
+		reads the stored row *without* taking the lock: the guard under test is
+		what the controller compares, and the deposit's own locking reads are
+		proven separately — modelling this one as a lock would make a plain save
+		of a row another session had merely read fail, which is not what the
+		server does to a read-modify-write of a row it owns.
+		"""
+
+		self._doc_before_save = None
+		if self.is_new():
+			return None
+
+		doctype = getattr(self, "doctype", None)
+		row = _ACTIVE_STORE.tables.get(doctype, {}).get(self.name)
+		if row is None:
+			if raise_exception:
+				raise DoesNotExistError(f"{doctype} {self.name} does not exist")
+			return None
+
+		previous = Document({key: value for key, value in row.items() if key != "flags"})
+		previous.doctype = doctype
+		previous.name = self.name
+		self._doc_before_save = previous
+		return previous
+
+	def has_permission(self, permtype="read"):
+		"""``Document.has_permission``: ``ignore_permissions`` first, then roles."""
+
+		if self.flags.ignore_permissions:
+			return True
+		return _ACTIVE_STORE.has_permission(getattr(self, "doctype", None), permtype, doc=self)
+
+	def check_permission(self, permtype="read", permlevel=None):
+		"""``Document.check_permission``: raise unless the operation is allowed."""
+
+		if not self.has_permission(permtype):
+			doctype = getattr(self, "doctype", None)
+			raise PermissionError(f"no {permtype} permission on {doctype} {self.name or '(nouveau)'}")
+		return True
+
 	def insert(self, *args, **kwargs):
 		return _ACTIVE_STORE.insert(self)
 
 	def save(self, *args, **kwargs):
 		return _ACTIVE_STORE.insert(self)
+
+	def delete(self, *args, **kwargs):
+		"""``Document.delete``: goes through ``frappe.delete_doc`` on the server."""
+
+		return _ACTIVE_STORE.delete(self, *args, **kwargs)
 
 	def db_insert(self, *args, **kwargs):
 		raise NotImplementedError("the double stores through insert() only")
@@ -917,7 +1072,20 @@ class Store:
 	def insert(self, doc):
 		doctype = getattr(doc, "doctype", None) or DPAE_DOCTYPE
 		meta = self.meta_for(doctype)
-		is_new = not doc.name
+		is_new = not doc.name or doc.name not in self.tables.get(doctype, {})
+
+		# Frappe's order, and it matters: the operation is permitted first
+		# (``create`` for a new row, ``write`` for an existing one), then the
+		# stored row is read into ``_doc_before_save`` — ``check_if_latest`` does
+		# it before ``run_before_save_methods`` — and only then does ``validate``
+		# run, so a controller can compare what it is about to write with what is
+		# already stored.
+		checker = getattr(doc, "check_permission", None)
+		if checker is not None:
+			checker("create" if is_new else "write")
+		loader = getattr(doc, "load_doc_before_save", None)
+		if loader is not None:
+			loader()
 
 		for field in meta["fields"]:
 			name = field["fieldname"]
@@ -976,6 +1144,32 @@ class Store:
 					raise DuplicateEntryError(
 						f"{doctype}: {field['fieldname']} {value!r} already stored in {stored_name}"
 					)
+
+	def delete(self, doc, ignore_permissions=False, **kwargs):
+		"""``frappe.delete_doc``: permission first, then ``on_trash``, then the row.
+
+		``on_trash`` runs while the row still exists, which is what lets a
+		controller refuse a deletion at all. Refusing it there is the second line:
+		the first is the ``delete`` permission, which this DocType grants to no
+		role, so a desk session is stopped before the hook is even reached.
+		"""
+
+		doctype = getattr(doc, "doctype", None) or DPAE_DOCTYPE
+		name = doc.name
+		permitted = ignore_permissions or getattr(doc.flags, "ignore_permissions", False)
+		if not permitted and not self.has_permission(doctype, "delete", doc=doc):
+			raise PermissionError(f"no delete permission on {doctype} {name}")
+
+		hook = getattr(doc, "on_trash", None)
+		if hook is not None and not getattr(doc.flags, "ignore_on_trash", False):
+			hook()
+
+		self.tables.get(doctype, {}).pop(name, None)
+
+		after = getattr(doc, "after_delete", None)
+		if after is not None:
+			after()
+		return True
 
 	def run_after_save_hooks(self, doc, is_new: bool) -> None:
 		"""The hooks Frappe runs once the row is stored, in its own order.
@@ -1214,7 +1408,13 @@ def complete_declaration(store, detail=DETAIL, **overrides):
 		declared_on=DECLARED_ON,
 		**COMPLETE_DECLARATION,
 	)
+	# The fixture, not the test: a suite that plays a session without the
+	# ``create`` permission still needs a declaration to play against, exactly as
+	# a bench fixture inserts with ``ignore_permissions``. The flag is dropped
+	# again, so a later save of this document is checked like any other.
+	doc.flags.ignore_permissions = True
 	doc.insert()
+	doc.flags.pop("ignore_permissions", None)
 	for key, value in overrides.items():
 		setattr(doc, key, value)
 	return doc
@@ -1299,5 +1499,9 @@ def insert_etablissement(store, **values):
 	}
 	payload.update(values)
 	doc = store.new_doc(ETABLISSEMENT_DOCTYPE, **payload)
+	# Only a System Manager may create an establishment; the fixture is built by
+	# the suite whatever role it plays, so it inserts as a bench fixture would.
+	doc.flags.ignore_permissions = True
 	doc.insert()
+	doc.flags.pop("ignore_permissions", None)
 	return doc
